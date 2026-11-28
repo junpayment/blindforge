@@ -70,6 +70,31 @@ const log = (msg) => {
 const sh = (cmd, args, opts = {}) =>
   execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], ...opts }).trim();
 
+// GitHub sometimes answers with a 5xx, or refuses a merge right after the base branch moved. Retry those a few times.
+// `done` says whether the call already took effect (e.g. the PR is merged), so a retry never repeats it
+function ghRetry(args, { tries = 3, waitSec = 15, done } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return sh("gh", args);
+    } catch (e) {
+      if (done?.()) return "";
+      if (i >= tries) throw e;
+      log(`gh ${args.slice(0, 2).join(" ")} failed (${i}/${tries}). Retrying in ${waitSec}s`);
+      spawnSync("sleep", [String(waitSec)]);
+    }
+  }
+}
+function mergePr(url) {
+  const merged = () => {
+    try {
+      return sh("gh", ["pr", "view", url, "--json", "state", "-q", ".state"]) === "MERGED";
+    } catch {
+      return false;
+    }
+  };
+  ghRetry(["pr", "merge", url, "--squash", "--delete-branch"], { done: merged });
+}
+
 // App config lives in apps/<name>.yaml (.yml also works)
 function loadApp(name) {
   const file = [".yaml", ".yml"].map((ext) => join(ROOT, "apps", `${name}${ext}`)).find((f) => existsSync(f));
@@ -224,11 +249,12 @@ function prepareCaches() {
   if (cachesReady) return;
   // Rebuild the image from this checkout's Dockerfile (a few seconds from cache if nothing changed).
   // Prevents running on a stale image whose volume or tool assumptions have drifted
-  const build = spawnSync("docker", ["build", "-q", "-f", join(ROOT, "agent.Dockerfile"), "-t", "blindforge-agent", ROOT], { encoding: "utf8" });
-  if (build.status !== 0) throw new InfraError(`Could not build the factory image: ${build.stderr}`);
+  // Docker that has stopped answering never returns, so every call here has a time limit
+  const build = spawnSync("docker", ["build", "-q", "-f", join(ROOT, "agent.Dockerfile"), "-t", "blindforge-agent", ROOT], { encoding: "utf8", timeout: 30 * 60_000 });
+  if (build.status !== 0) throw new InfraError(`Could not build the factory image: ${timedOut(build) ? "Docker did not answer within 30 minutes" : build.stderr}`);
   for (const v of CACHE_VOLUMES) {
-    const res = spawnSync("docker", ["run", "--rm", "-u", "root", "-v", `${v}:/v`, "blindforge-agent", "chown", "pwuser:pwuser", "/v"], { encoding: "utf8" });
-    if (res.status !== 0) throw new InfraError(`Could not prepare cache volume ${v}: ${res.stderr}`);
+    const res = spawnSync("docker", ["run", "--rm", "-u", "root", "-v", `${v}:/v`, "blindforge-agent", "chown", "pwuser:pwuser", "/v"], { encoding: "utf8", timeout: 5 * 60_000 });
+    if (res.status !== 0) throw new InfraError(`Could not prepare cache volume ${v}: ${timedOut(res) ? "Docker did not answer within 5 minutes" : res.stderr}`);
   }
   cachesReady = true;
 }
@@ -254,7 +280,8 @@ function compose(ctx, args, { capture = false, stdio, timeoutMin } = {}) {
     encoding: "utf8",
     stdio: stdio ?? (capture ? ["ignore", "pipe", "pipe"] : "inherit"),
     maxBuffer: 64 * 1024 * 1024,
-    timeout: timeoutMin ? timeoutMin * 60_000 : undefined,
+    // Without a limit, a call to a Docker that has stopped answering waits forever. Calls with no limit of their own get 3 hours
+    timeout: (timeoutMin ?? 180) * 60_000,
   });
   // `run --rm` removes the container but leaves the project network behind. Left to pile up, they exhaust Docker's address pool
   // and new networks fail with "non-overlapping IPv4 address pool", so clean up every time.
@@ -878,7 +905,7 @@ function commitHoldout(dir, message) {
 // Push the holdout clone's current branch as a PR to the holdout repo and merge it
 function mergeHoldoutBranch(ctx, wctx, title, body) {
   const url = openPr(wctx, { draft: false, force: true, repo: ctx.app.holdoutRepo, title, body });
-  sh("gh", ["pr", "merge", url, "--squash", "--delete-branch"]);
+  mergePr(url);
   log(`Merged the holdout: ${url}`);
   setStatus({ pr: undefined });
   return url;
@@ -1141,7 +1168,7 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false } = {}) {
 
   const url = openPr(ctx, {
       force: true, draft: false, body: `✅ Passed the gates and the holdout.\n\nCloses #${ctx.issue}` });
-  sh("gh", ["pr", "merge", url, "--squash", "--delete-branch"]);
+  mergePr(url);
   log(`Merged: ${url}`);
   const code = await deploy(ctx.app.name);
   // The next build may merge now. The regression run below doesn't need the lock (it has its own names)
@@ -1437,7 +1464,7 @@ async function holdout(appName, issue) {
         ...rows,
       ].join("\n"),
     });
-    sh("gh", ["pr", "merge", url, "--squash", "--delete-branch"]);
+    mergePr(url);
     rmSync(base, { recursive: true, force: true });
     log(`Merged the holdout: ${url}`);
     return 0;
@@ -1477,10 +1504,10 @@ async function deploy(appName) {
   const app = loadApp(appName);
   const base = app.baseBranch ?? "main";
   setStatus({ stage: "Release" });
-  const sha = sh("gh", ["api", `repos/${app.repo}/commits/${base}`, "-q", ".sha"]);
+  const sha = ghRetry(["api", `repos/${app.repo}/commits/${base}`, "-q", ".sha"]);
 
   // If this commit already has a Release, don't create another (no double deploys)
-  const tags = sh("gh", ["api", "--paginate", `repos/${app.repo}/git/matching-refs/tags/${TAG_PREFIX}`,
+  const tags = ghRetry(["api", "--paginate", `repos/${app.repo}/git/matching-refs/tags/${TAG_PREFIX}`,
     "--jq", '.[] | [(.ref | sub("^refs/tags/"; "")), .object.sha] | @tsv'])
     .split("\n").filter(Boolean).map((l) => { const [name, tagSha] = l.split("\t"); return { name, sha: tagSha }; });
   const existing = tags.find((t) => t.sha === sha);
