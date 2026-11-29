@@ -10,7 +10,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
-const c = {
+// NO_COLOR: plain text (the symbols still carry the meaning)
+const c = process.env.NO_COLOR ? new Proxy({}, { get: () => "" }) : {
   reset: "\x1b[0m", bold: "\x1b[1m", dim: "\x1b[2m",
   red: "\x1b[31m", green: "\x1b[32m", yellow: "\x1b[33m", blue: "\x1b[34m", magenta: "\x1b[35m", cyan: "\x1b[36m",
   gray: "\x1b[90m", brightCyan: "\x1b[96m", brightYellow: "\x1b[93m",

@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  appSettings, attemptHistory, classify, estimate, fmt, lastRunActivity, NO_COLORS as c, pipeline, renderActivity,
+  renderEstimate, renderHistory, renderPipeline, renderQueue, stallLevel, stageMedians, timeline,
+} from "../bin/progress.mjs";
+import { iso, judgedBuild, passingBuild, runningBuild } from "./fixtures.mjs";
+
+const min = (x) => x * 60_000;
+const at = (x) => Date.parse(iso(x));
+
+test("classify: events map to stages", () => {
+  assert.equal(classify("issue #5: something").stage, "spec");
+  assert.equal(classify("specs/x.md: writing tests for acceptance criteria A1").stage, "holdout");
+  assert.equal(classify("attempt 1: holdout-writer is working…").stage, "holdout");
+  assert.deepEqual(classify("attempt 2: agent is working…"), { stage: "attempt", attempt: 2, sub: "ai", start: true });
+  assert.equal(classify("gates: lint / types / unit / E2E").sub, "gates");
+  assert.equal(classify("holdout: acceptance tests (3 IDs of specs/x.md + @golden)").sub, "holdout");
+  assert.deepEqual(classify("attempt 1: failed — Failed holdout scenarios: A1, B22"),
+    { stage: "attempt", attempt: 1, result: "failed", ids: ["A1", "B22"] });
+  assert.equal(classify("attempt 1: failed — Failed: gates (one of lint)").gatesFailed, true);
+  assert.deepEqual(classify("judge: test A1 / implementation - / spec - / unsure -").verdict,
+    { test: ["A1"], implementation: [], spec: [], unsure: [] });
+  assert.equal(classify("Merged: https://example.com/pull/1").stage, "deploy");
+  assert.equal(classify("Hit exception paths; waiting for approval: https://example.com/pull/1").waiting, "approval");
+  assert.deepEqual(classify("regress: 2 failing: A1, A2"), { stage: "regress", result: "failed", ids: ["A1", "A2"] });
+  assert.equal(classify("\x1b[31msomething else\x1b[0m").stage, undefined);
+});
+
+test("pipeline: a finished build is done all the way", () => {
+  const items = pipeline(passingBuild());
+  assert.deepEqual(items.map((x) => [x.label, x.status]), [
+    ["spec", "done"], ["holdout", "done"], ["attempt 1/3", "done"], ["merge", "done"], ["deploy", "done"], ["regress", "done"],
+  ]);
+  assert.equal(items[1].ms, min(4)); // holdout 1 → 5
+  assert.equal(items[2].ms, min(17)); // attempt 5 → 22 (AI 10 + gates 3 + holdout 4)
+});
+
+test("pipeline: a running build marks the current stage and its steps", () => {
+  const run = runningBuild(10); // up to "holdout: acceptance tests" in attempt 1
+  const now = at(19.5);
+  const items = pipeline(run, { now, regressAfterMerge: true });
+  assert.deepEqual(items.map((x) => x.status), ["done", "done", "current", "pending", "pending", "pending"]);
+  const attempt = items[2];
+  assert.deepEqual(attempt.subs.map((s) => [s.label, s.status, s.ms]),
+    [["AI", "done", min(10)], ["gates", "done", min(3)], ["holdout", "current", min(1.5)]]);
+  assert.equal(renderPipeline(items, { c, max: 200 }),
+    "✓spec 1m › ✓holdout 4m › ▶attempt 1/3 14m30s (✓AI 10m ✓gates 3m ▶holdout 1m30s) › ○merge › ○deploy › ○regress");
+});
+
+test("pipeline: regress shows only when it happened or the app turns it on", () => {
+  const run = runningBuild(10);
+  assert.ok(!pipeline(run, { now: at(20) }).some((x) => x.stage === "regress"));
+});
+
+test("pipeline: a failed run marks where it stopped, a dead one is stopped", () => {
+  const failed = { ...runningBuild(6), running: false, result: "failed", finishedAt: iso(6) };
+  assert.equal(pipeline(failed).find((x) => x.stage === "holdout").status, "failed");
+  const dead = { ...runningBuild(9), running: false, result: "interrupted", updatedAt: iso(16) };
+  const items = pipeline(dead);
+  assert.equal(items.find((x) => x.stage === "attempt").status, "stopped");
+  assert.equal(items.find((x) => x.stage === "merge").status, "pending");
+});
+
+test("pipeline: the strip is squeezed to fit", () => {
+  const items = pipeline(runningBuild(10), { now: at(19.5), regressAfterMerge: true });
+  const line = renderPipeline(items, { c, max: 80 });
+  assert.ok(line.length <= 80, line);
+  assert.match(line, /▶attempt 1\/3/);
+});
+
+test("timeline: judge and re-scoring", () => {
+  const tl = timeline(judgedBuild());
+  assert.equal(tl.judges.length, 1);
+  assert.deepEqual(tl.judges[0].verdict.test, ["A1"]);
+  assert.equal(tl.judges[0].testsFixed, true);
+  const rows = attemptHistory(tl);
+  assert.deepEqual(rows.map((r) => [r.label, r.note, r.mark, r.text]), [
+    ["attempt 1", "", "✗", "failing: A1, A2"],
+    ["attempt 2", "", "✗", "gates failed"],
+    ["attempt 3", "", "✗", "failing: A1"],
+    ["judge", undefined, "◆", "test: A1 → tests fixed"],
+    ["attempt 3", "re-scored (corrected tests)", "✓", "passed"],
+    ["attempt 3", "re-scored (new main)", "✓", "passed"],
+  ]);
+  assert.deepEqual(rows[0].steps, ["AI 10m", "gates 3m", "holdout 2m"]);
+  const items = pipeline(judgedBuild());
+  assert.deepEqual(items.map((x) => x.label), ["spec", "holdout", "attempt 3/3", "judge", "merge", "deploy"]);
+  assert.equal(items.find((x) => x.stage === "judge").ms, min(3));
+  assert.equal(renderHistory(rows, { c })[0], "    attempt 1  AI 10m  gates 3m  holdout 2m  ✗ failing: A1, A2");
+});
+
+test("stageMedians: medians per stage and per attempt step", () => {
+  const med = stageMedians([passingBuild({ ai: 10 }), passingBuild({ ai: 20 }), passingBuild({ ai: 30 })]);
+  assert.equal(med["attempt.ai"], min(20));
+  assert.equal(med["attempt.gates"], min(3));
+  assert.equal(med.holdout, min(4));
+});
+
+test("estimate: needs enough history, then adds up what's left", () => {
+  const past = [passingBuild({ ai: 10, file: "a" }), passingBuild({ ai: 20, file: "b" }), passingBuild({ ai: 30, file: "c" })];
+  const run = runningBuild(8, { ai: 20 }); // AI working since minute 5
+  const now = at(9);
+  assert.equal(estimate(run, [run, ...past.slice(0, 2)], { now }), null);
+  const est = estimate(run, [run, ...past], { now, items: pipeline(run, { now, regressAfterMerge: true }) });
+  // attempt: AI 20 - 4 + gates 3 + holdout 4 = 23; then merge 0.5 + deploy 0.1 + regress 17.4
+  assert.equal(est.stageMs, min(23));
+  assert.equal(Math.round(est.totalMs / 1000), 23 * 60 + 30 + 6 + 17.4 * 60);
+  assert.equal(est.samples, 3);
+  assert.match(renderEstimate(est, { c }), /^est\. ~23m left in attempt 1\/3 · ~41m left overall \(median of 3 past runs\)$/);
+  assert.equal(estimate({ ...run, running: false }, past, { now }), null);
+});
+
+test("history: a phase stopped by the watchdog says so", () => {
+  const run = runningBuild(8);
+  run.events = [...run.events,
+    { at: iso(40), msg: "agent produced no output for 10 minutes, so it was stopped. Retrying" },
+    { at: iso(41), msg: "attempt 1: failed — Failed holdout scenarios: A1" }];
+  const rows = attemptHistory(timeline(run, at(42)));
+  assert.equal(rows[0].text, "failing: A1 (stopped: agent: no output for 10 min)");
+});
+
+test("stall: levels and the line", () => {
+  assert.equal(stallLevel(min(60), 0), "ok"); // watchdog off
+  assert.equal(stallLevel(min(4), 10), "ok");
+  assert.equal(stallLevel(min(5), 10), "warn");
+  assert.equal(stallLevel(min(9), 10), "danger");
+  assert.equal(renderActivity(min(2), 10, { c }), "◦ last activity 2 min ago");
+  assert.equal(renderActivity(min(6), 10, { c }), "! last activity 6 min ago (counts as stalled at 10 min)");
+  assert.match(renderActivity(min(9.5), 10, { c }), /^!! /);
+});
+
+test("lastRunActivity: the newest of the last event and the report files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "progress-"));
+  const run = { startedAt: iso(0), events: [{ at: iso(1), msg: "x" }], reportDir: dir };
+  assert.equal(lastRunActivity(run), at(1));
+  writeFileSync(join(dir, "agent.log"), "");
+  utimesSync(join(dir, "agent.log"), new Date(at(3)), new Date(at(3)));
+  assert.equal(lastRunActivity(run), at(3));
+});
+
+test("appSettings: stallMinutes and regressAfterMerge, with defaults", () => {
+  const root = mkdtempSync(join(tmpdir(), "progress-"));
+  assert.deepEqual(appSettings(root, "none"), { stallMinutes: 10, regressAfterMerge: false });
+  const { mkdirSync } = process.getBuiltinModule("node:fs");
+  mkdirSync(join(root, "apps"));
+  writeFileSync(join(root, "apps", "x.yaml"), "repo: a/b\nstallMinutes: 20 # minutes\nregressAfterMerge: true\n");
+  assert.deepEqual(appSettings(root, "x"), { stallMinutes: 20, regressAfterMerge: true });
+  writeFileSync(join(root, "apps", "off.yaml"), "stallMinutes: 0\n");
+  assert.equal(appSettings(root, "off").stallMinutes, 0);
+});
+
+test("queue: waiting items say what they wait for", () => {
+  const q = {
+    command: "queue", app: "sample-app", parallel: 1, startedAt: iso(0),
+    items: [
+      { issue: 1, status: "done" }, { issue: 2, status: "running", startedAt: iso(0) },
+      { issue: 3, status: "waiting", waitingFor: "#2" }, { issue: 4, status: "waiting", waitingFor: "memory" },
+    ],
+  };
+  assert.deepEqual(renderQueue(q, { c, now: at(5) }), [
+    "  sample-app parallel 1 · 1 running · 2 waiting · 1 done · 0 failed",
+    "    ▶ #2 running 5m00s",
+    "    … #3 waiting for #2",
+    "    … #4 waiting for free memory",
+    "    ✓ #1",
+  ]);
+});
+
+test("fmt", () => {
+  assert.equal(fmt(45_000), "45s");
+  assert.equal(fmt(min(12.5)), "12m");
+  assert.equal(fmt(min(12.5), { seconds: true }), "12m30s");
+  assert.equal(fmt(min(65)), "1h05m");
+});
