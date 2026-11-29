@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { decideRescore } from "./sync-paths.mjs";
+import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -639,8 +640,10 @@ function lintHoldout(ctx) {
 }
 
 // `blindforge regress <app>`: every hidden test against the base branch, outside of any build.
-// Failures go into one issue on the app repo, listing only IDs and spec numbers (no test content)
-async function regress(appName) {
+// Failures go into one issue on the app repo, listing only IDs and spec numbers (no test content).
+// With affected ({ file, ids } of the merged spec; regressAfterMerge: "affected"), it runs only that spec's tests,
+// tests of other specs the spec mentions, and @golden (see regress-scope.mjs)
+async function regress(appName, { affected } = {}) {
   const app = loadApp(appName);
   // Builds running side by side can each start a regression run after their merge, so every run gets its own names
   const id = `regress-${process.pid}`;
@@ -655,9 +658,23 @@ async function regress(appName) {
   ctx.holdout = cloneFresh(app.holdoutRepo, join(ROOT, "work", app.name, `${id}-holdout`));
   ctx.reportDir = ctx.reportRoot;
   mkdirSync(ctx.reportDir, { recursive: true });
-  log(`regress: every hidden test against ${app.repo}@${sha}`);
+  let scope = { label: "all tests" };
+  if (affected) {
+    const specPath = join(ctx.workspace, affected.file);
+    const specText = existsSync(specPath) ? readFileSync(specPath, "utf8") : "";
+    const { ownIds, referencedIds, ids } = affectedIds({ ownIds: affected.ids, specText, knownIds: holdoutTestIds(ctx.holdout) });
+    scope = {
+      grep: ids.length ? idGrep(ids, { golden: true }) : "@golden",
+      label: `affected: ${ownIds.length} IDs of ${affected.file}` +
+        `${referencedIds.length ? ` + ${referencedIds.length} referenced (${referencedIds.join(", ")})` : ""} + @golden`,
+    };
+  }
+  const workers = regressWorkersArg(app);
+  const runName = affected ? "`blindforge regress`, affected tests only" : "`blindforge regress`, all tests";
+  log(`regress: ${affected ? scope.label : "every hidden test"} against ${app.repo}@${sha}${workers ? ` (${workers})` : ""}`);
   try {
-    const { summary } = runHoldout(ctx, { label: "all tests" });
+    const { summary } = runHoldout(ctx, { ...scope, ...(workers ? { args: workers } : {}) });
+    if (!affected) noteFullRegress(app.name);
     const failing = summary.filter((x) => x.status !== "passed").map((x) => x.id);
     const tests = reportTests(join(ctx.reportDir, "report.json"));
     const specOf = (id) => tests.find((t) => t.id === id)?.file?.match(/(\d{3})-/)?.[1];
@@ -666,13 +683,15 @@ async function regress(appName) {
     const open = JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--search", `"${title}" in:title`, "--json", "number,title"]))
       .find((i) => i.title === title);
     if (failing.length === 0) {
-      log(`regress: all ${summary.length} passed`);
-      if (open) sh("gh", ["issue", "close", String(open.number), "-R", app.repo, "--comment", `${FACTORY_MARK}\n✅ All acceptance tests pass on ${sha}.`]);
+      log(`regress: all ${summary.length} passed${affected ? " (affected tests only)" : ""}`);
+      // Only a full run shows that everything passes, so an affected run leaves an open issue as it is
+      if (open && !affected) sh("gh", ["issue", "close", String(open.number), "-R", app.repo, "--comment", `${FACTORY_MARK}\n✅ All acceptance tests pass on ${sha}.`]);
       return 0;
     }
     const body = [
       FACTORY_MARK,
-      `❌ ${failing.length} of ${summary.length} acceptance tests fail on \`${sha}\` (\`blindforge regress\`).`,
+      `❌ ${failing.length} of ${summary.length} acceptance tests fail on \`${sha}\` (${runName}).`,
+      ...(affected ? ["", `Scope: ${scope.label}. Tests outside this scope were not run.`] : []),
       "",
       ...failing.map((id) => `- ${id}${specOf(id) ? ` (spec ${specOf(id)})` : ""}`),
       "",
@@ -1184,13 +1203,16 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false } = {}) {
       force: true, draft: false, body: `✅ Passed the gates and the holdout.\n\nCloses #${ctx.issue}` });
   mergePr(url);
   log(`Merged: ${url}`);
+  // Counted under the merge lock, so builds side by side don't lose a merge
+  const regressPlan = planRegressAfterMerge(ctx.app);
   const code = await deploy(ctx.app.name);
   // The next build may merge now. The regression run below doesn't need the lock (it has its own names)
   releaseMergeLock(ctx);
-  if (code === 0 && ctx.app.regressAfterMerge) {
+  if (code === 0 && regressPlan) {
     // A build scores only this spec's tests and @golden. Check that the merge didn't break any other spec's tests
-    log("regressAfterMerge: running every hidden test against the merged base branch");
-    await regress(ctx.app.name);
+    // ("affected": only the tests this spec touches, with every fullRegressEvery-th merge running everything)
+    log(`regressAfterMerge: running ${regressPlan === "full" ? "every hidden test" : "the affected tests"} against the merged base branch`);
+    await regress(ctx.app.name, regressPlan === "affected" ? { affected: { file: ctx.target.file, ids: ctx.target.ids } } : {});
   }
   return code;
 }

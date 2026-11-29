@@ -1,0 +1,122 @@
+// What the regression run after a merge covers, and when the full run is due.
+//
+// regressAfterMerge:
+//   "affected"  after a merge, run only the merged spec's tests, tests of other specs whose IDs the merged spec
+//               mentions (e.g. rows it replaces), and @golden. Every fullRegressEvery-th merge runs everything instead
+//   "full"/true every hidden test after every merge (the old behavior)
+//   false       no regression run after a merge
+// The merges since the last full run are counted in state/<app>.regress-count.json. Any full run
+// (after a merge, at the end of a queue, or `blindforge regress`) resets the count.
+
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_STATE_DIR = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "state");
+export const DEFAULT_FULL_REGRESS_EVERY = 5;
+
+// "affected" | "full" | null (off). true and any other unknown truthy value mean "full", the safe side
+export function regressMode(app) {
+  const v = app?.regressAfterMerge;
+  if (v === undefined || v === null || v === false) return null;
+  if (v === "affected") return "affected";
+  return "full";
+}
+
+// Every how many merges the full run happens in "affected" mode. 0 = only at the end of a queue or by hand
+export function fullRegressEvery(app) {
+  const n = app?.fullRegressEvery;
+  return Number.isInteger(n) && n >= 0 ? n : DEFAULT_FULL_REGRESS_EVERY;
+}
+
+// Extra Playwright arguments for regression runs ("--workers=N"), or "" to keep the holdout's own setting
+export function regressWorkersArg(app) {
+  const w = app?.regressWorkers;
+  if (Number.isInteger(w) && w > 0) return `--workers=${w}`;
+  if (typeof w === "string" && /^(\d+|\d+%)$/.test(w.trim()) && !/^0+%?$/.test(w.trim())) return `--workers=${w.trim()}`;
+  return "";
+}
+
+const counterFile = (appName, stateDir) => join(stateDir, `${appName}.regress-count.json`);
+
+export function readRegressCount(appName, { stateDir = DEFAULT_STATE_DIR } = {}) {
+  try {
+    const data = JSON.parse(readFileSync(counterFile(appName, stateDir), "utf8"));
+    return { mergesSinceFull: Number.isInteger(data.mergesSinceFull) ? data.mergesSinceFull : 0, lastFullAt: data.lastFullAt ?? null };
+  } catch {
+    return { mergesSinceFull: 0, lastFullAt: null };
+  }
+}
+
+function writeRegressCount(appName, data, stateDir) {
+  mkdirSync(stateDir, { recursive: true });
+  const file = counterFile(appName, stateDir);
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
+  renameSync(tmp, file);
+}
+
+// Call once per auto-merge. Counts the merge and returns what the regression run after it should be:
+// "full", "affected", or null (regressAfterMerge is off)
+export function planRegressAfterMerge(app, { stateDir = DEFAULT_STATE_DIR } = {}) {
+  const mode = regressMode(app);
+  if (!mode) return null;
+  const count = readRegressCount(app.name, { stateDir });
+  const mergesSinceFull = count.mergesSinceFull + 1;
+  writeRegressCount(app.name, { ...count, mergesSinceFull }, stateDir);
+  if (mode === "full") return "full";
+  const every = fullRegressEvery(app);
+  return every > 0 && mergesSinceFull >= every ? "full" : "affected";
+}
+
+// Record that a full regression run finished (pass or fail; its failures went into the issue)
+export function noteFullRegress(appName, { stateDir = DEFAULT_STATE_DIR, at = new Date().toISOString() } = {}) {
+  writeRegressCount(appName, { mergesSinceFull: 0, lastFullAt: at }, stateDir);
+}
+
+// True when regressAfterMerge is on and some merges have not been covered by a full run yet
+export function fullRegressDue(app, { stateDir = DEFAULT_STATE_DIR } = {}) {
+  if (!regressMode(app)) return false;
+  return readRegressCount(app.name, { stateDir }).mergesSinceFull > 0;
+}
+
+// For the end of a queue: run the full regression if it is due. runRegress(appName) runs the full `regress`
+// (which resets the count) and resolves to its exit code. Resolves to null when nothing was due
+export async function runFullRegressIfDue(app, runRegress, { stateDir = DEFAULT_STATE_DIR, log = () => {} } = {}) {
+  if (!fullRegressDue(app, { stateDir })) return null;
+  const { mergesSinceFull } = readRegressCount(app.name, { stateDir });
+  log(`regress: ${mergesSinceFull} merge(s) since the last full run; running every hidden test`);
+  return runRegress(app.name);
+}
+
+// IDs of the tests in a holdout clone (the start of the test name). Only reads the files; never runs them
+export function holdoutTestIds(holdoutDir) {
+  const ids = new Set();
+  const walk = (d) => {
+    for (const ent of readdirSync(d, { withFileTypes: true })) {
+      if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
+      const p = join(d, ent.name);
+      if (ent.isDirectory()) walk(p);
+      else if (/\.(ts|js|mjs)$/.test(ent.name)) {
+        for (const m of readFileSync(p, "utf8").matchAll(/\btest(?:\.\w+)?\(\s*["'`]([A-Z]+\d+)\s/g)) ids.add(m[1]);
+      }
+    }
+  };
+  const tests = join(holdoutDir, "tests");
+  if (existsSync(tests)) walk(tests);
+  return ids;
+}
+
+// What an "affected" run covers: the merged spec's own IDs, plus IDs the spec's text mentions that are tests of
+// other specs (rows it replaces or builds on). Mentions that aren't holdout tests are ignored.
+// Returns { ownIds, referencedIds, ids }; the caller adds @golden to the grep
+export function affectedIds({ ownIds = [], specText = "", knownIds = new Set() }) {
+  const own = [...new Set(ownIds)];
+  const ownSet = new Set(own);
+  const referenced = new Set();
+  for (const m of specText.matchAll(/\b([A-Z]+\d+)\b/g)) {
+    if (!ownSet.has(m[1]) && knownIds.has(m[1])) referenced.add(m[1]);
+  }
+  const referencedIds = [...referenced].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  return { ownIds: own, referencedIds, ids: [...own, ...referencedIds] };
+}
