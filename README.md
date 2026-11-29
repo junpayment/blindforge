@@ -280,6 +280,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `regressAfterMerge` | After an auto-merge and deploy, run `blindforge regress` (default `false`) |
 | `repeatCheck` | After a pass, run this spec's tests this many more times without retries (default 3, 0 = off) |
 | `timeoutsMinutes` | Time limits for `agent`, `gates`, `holdout` and `regress` (the full run; default 3× `holdout`) |
+| `syncIgnorePaths` | Globs (`**`, `*`, `?`) for base-branch changes that don't need a re-score. If the base moves during a build and only these paths changed (and the hidden tests didn't), the base is merged in without scoring again (default `["specs/**", "docs/**", "design/**", "**/*.md"]`; `[]` = always re-score) |
 
 ## Limitations
 
