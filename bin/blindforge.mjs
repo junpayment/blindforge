@@ -31,6 +31,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
+import { decideRescore } from "./sync-paths.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -765,7 +766,8 @@ function releaseMergeLock(ctx) {
 }
 
 // Take the merge lock. If the base branch moved since this build cloned it, merge it in, bring the holdout up to date
-// (other builds may have merged tests), and score again. Keeps the lock only when the build can go on to merge
+// (other builds may have merged tests), and score again — unless only syncIgnorePaths changed and the tests didn't.
+// Keeps the lock only when the build can go on to merge
 async function syncWithBase(ctx) {
   await acquireMergeLock(ctx);
   const base = ctx.app.baseBranch;
@@ -774,7 +776,8 @@ async function syncWithBase(ctx) {
   const head = git("rev-parse", `origin/${base}`);
   if (head === ctx.baseSha) return { ok: true };
 
-  log(`${base} moved while this build ran (${ctx.baseSha.slice(0, 7)} → ${head.slice(0, 7)}). Merging it in and scoring again`);
+  log(`${base} moved while this build ran (${ctx.baseSha.slice(0, 7)} → ${head.slice(0, 7)}). Merging it in`);
+  const changed = git("diff", "--name-only", "--no-renames", ctx.baseSha, head).split("\n").filter(Boolean);
   if (spawnSync("git", ["-C", ctx.workspace, "merge", "-q", "--no-edit", `origin/${base}`]).status !== 0) {
     spawnSync("git", ["-C", ctx.workspace, "merge", "--abort"]);
     releaseMergeLock(ctx);
@@ -783,7 +786,18 @@ async function syncWithBase(ctx) {
   ctx.baseSha = head;
   // Judge fixes are merged into the holdout's default branch as they happen, so nothing local is lost
   sh("git", ["-C", ctx.holdout, "fetch", "-q", "origin"], { timeout: CLONE_TIMEOUT_MS });
+  // Compare trees, not commits: a judge fix squash-merged from this clone leaves the tests as they were scored
+  const holdoutMoved = sh("git", ["-C", ctx.holdout, "rev-parse", "HEAD^{tree}"]) !== sh("git", ["-C", ctx.holdout, "rev-parse", "origin/HEAD^{tree}"]);
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "--detach", "origin/HEAD"]);
+
+  // Only specs, docs and the like changed (syncIgnorePaths): the merge keeps the PR mergeable, scoring again adds nothing
+  const decision = decideRescore({ changed, ignorePaths: ctx.app.syncIgnorePaths, holdoutMoved });
+  if (!decision.rescore) {
+    const shown = decision.ignored.slice(0, 5).join(", ") + (decision.ignored.length > 5 ? `, … (${decision.ignored.length} files)` : "");
+    log(`${base} moved (only ignored paths: ${shown || "no file changes"}); not scoring again`);
+    return { ok: true };
+  }
+  log(`Scoring again after merging the new ${base} (${decision.reason}${decision.relevant.length ? `: ${decision.relevant.slice(0, 5).join(", ")}${decision.relevant.length > 5 ? ", …" : ""}` : ""})`);
 
   ctx.reportDir = join(ctx.reportDir, "after-base-merge");
   mkdirSync(ctx.reportDir, { recursive: true });
