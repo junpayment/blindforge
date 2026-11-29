@@ -233,6 +233,22 @@ You can run builds for different issues of the same app at the same time (separa
 - **A moved base branch is scored again.** If another build merged while this one ran, blindforge merges the new base branch into the branch, updates the hidden tests (the other build may have added or fixed some), and runs the gates and the holdout again before merging. If they fail, the build keeps fixing as usual. If the merge conflicts, it opens a draft PR and stops; run `blindforge build` again to start from the new base.
 - **Tests that change other specs' behavior.** If a spec changes behavior that other specs' tests check, merge the rewritten tests right before that build, and don't run builds that those tests cover at the same time.
 
+### A queue of issues
+
+```
+blindforge queue <app> <issue>... [--parallel N] [--regress-at-end] [--dry-run]
+```
+
+Builds the issues one after another (or N at once) without waiting for a human to start the next one.
+
+- **How many at once.** `--parallel N` (default 1), capped by Docker's memory: `floor(docker MemTotal / memoryPerBuildGB)`. `memoryPerBuildGB` goes in the app config (default 4). If `docker info` doesn't answer, the queue stops before starting anything.
+- **Order and dependencies.** Issues start in the order given. An issue waits for its dependencies: every `#N` on a body line that starts with `依存`, `Depends on` or `Blocked by`, plus GitHub's "blocked by" relationships. A dependency in the queue goes first and counts once it merges (or, for a PR left for a human, once its issue closes); if it ends as a draft or fails, the issues that depend on it are not built. An open dependency outside the queue is checked every 3 minutes until it closes; other issues go ahead meanwhile. A cycle inside the queue stops the queue before it starts.
+- **Each build is its own process**: `blindforge build <app> <issue>`, detached from the terminal, output in `reports/<app>/queue-<runId>/<issue>.log`. Merges still go one at a time (see above). A failure doesn't stop the others; a summary (merged / exception / draft / failed / not started) is printed at the end, and the exit code is 0 only if every issue merged or is waiting for a human.
+- **Regression at the end.** With `regressAfterMerge: "affected"`, the full run that's due is run once the queue drains. `--regress-at-end` runs `blindforge regress` even when none is due.
+- **Ctrl+C / SIGTERM** stops launching new builds. Running builds keep going (they are not sent the signal), and the queue waits for them and records their results. A second Ctrl+C leaves at once; the builds still run to the end and show up in `blindforge status`.
+- `--dry-run` prints the dependencies and the order it would start them in, without starting anything.
+- The queue writes `state/<app>-queue-<runId>.json`: `parallel`, and per issue `status` (`waiting` / `running` / `done` / `failed`), `waitingFor` (`"#N"`, `"memory"` when ready but every slot allowed by Docker's memory is taken, or `null`), `result` (`merged` / `draft` / `exception` / `failed`) and the build's own `stateFile`.
+
 ### Deploys
 
 blindforge never touches production. It tags `main` and creates a GitHub Release (`deploy-YYYYMMDD-N`). Your app's GitHub Actions workflow deploys on that release. The release is created with your `gh` token, so the workflow fires (releases created with `GITHUB_TOKEN` don't trigger workflows).
