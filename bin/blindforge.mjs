@@ -12,6 +12,7 @@
 //                                    The production deploy is done by the app's GitHub Actions, triggered by the Release
 //   blindforge preview <app> <pr|branch> Start it in a container and expose it on localhost so a human can try it
 //   blindforge status                   Show running and past factory runs in a TUI (--once to print once)
+//   blindforge queue <app> <issue>...   Build issues in order, N at once (--parallel N); see bin/queue.mjs
 //
 // 1. Clone the app repo into a throwaway workspace
 // 2. Have the AI implement it in the agent container (it can only see the workspace)
@@ -1637,6 +1638,7 @@ const usage = `usage:
   blindforge resume <app> <issue>        continue from the issue's open draft PR (e.g. after a spec fix)
   blindforge deploy <app>
   blindforge regress <app>                run every hidden test against the base branch; failures go into one issue
+  blindforge queue <app> <issue>... [--parallel N] [--regress-at-end] [--dry-run]   build issues in order, N at once
   blindforge preview <app> <pr-number|branch>   (set the port with PREVIEW_PORT, default 8787)`;
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -1653,6 +1655,12 @@ const commands = {
 if (cmd === "status") {
   const { statusTui } = await import("./status.mjs");
   await statusTui(ROOT, { once: rest.includes("--once") });
+} else if (cmd === "queue") {
+  const { queueMain } = await import("./queue.mjs");
+  queueMain(ROOT, rest, { loadApp }).then((code) => process.exit(code), (e) => {
+    console.error(e.message);
+    process.exit(1);
+  });
 } else if (commands[cmd] && rest.length === (cmd === "deploy" || cmd === "regress" ? 1 : 2)) {
   if (cmd !== "preview") startStatus(cmd, loadApp(rest[0]), rest[1] ?? "main");
   commands[cmd](...rest).then(
