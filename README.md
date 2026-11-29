@@ -269,6 +269,18 @@ blindforge status
 ```
 
 - Runs: running, done, failed, error or interrupted, with the stage, attempt, elapsed time and PR
+- Where each run is in the pipeline, as one line under a running run and in its details. `✓` done (with how long it took), `▶` running now (with the time so far), `○` not yet, `✗` failed there, `■` stopped there. Inside the attempt it shows the step (AI → gates → holdout); judge and regress show only when they run.
+
+  ```
+  ✓spec 1m › ✓holdout 4m › ▶attempt 2/3 39m01s (✓AI ✓gates ▶holdout 2m01s) › ○merge › ○deploy › ○regress
+  ```
+
+- The details of a run add:
+  - one line per attempt (and per judge call): how long the AI, the gates and the holdout took, and the failing IDs or `✓`
+  - an estimate of the time left, from the median time of each stage over the app's past successful builds (shown only with 3 or more of them). It assumes the running attempt passes, so read it as a guess
+  - how long ago the run last did something (the last event, or a write to `agent.jsonl` / `agent.log` / `gates.log` / `progress.jsonl` / `app.log`). Yellow `!` past half the app's `stallMinutes` (default 10), red `!!` past 90%
+- Queues (`blindforge queue`), when there are any: what's running, and what each waiting issue waits for (another issue, or free memory)
+- `NO_COLOR=1` turns the colors off. The symbols carry the same meaning
 - Containers and traffic, per issue:
 
   ```

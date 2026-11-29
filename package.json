@@ -7,6 +7,9 @@
   "bin": {
     "blindforge": "bin/blindforge.mjs"
   },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "engines": {
     "node": ">=22"
   },
