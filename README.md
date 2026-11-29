@@ -201,6 +201,16 @@ A build doesn't run all the hidden tests. It runs **this spec's tests plus the g
 
 Breakage elsewhere is caught by `blindforge regress <app>`, which runs every test against the base branch. Run it after merges or on a schedule (cron, launchd, a CI job), or set `regressAfterMerge: true` to run it automatically after every auto-merge. A failing regression doesn't change the build's result; it opens (or comments on) one issue on the app repo.
 
+#### Narrowing the regression after a merge
+
+Running every test after every merge gets slow as the tests grow, and the next build waits for it. With `regressAfterMerge: "affected"` the run after a merge covers only:
+
+- the merged spec's acceptance tests,
+- tests of other specs whose IDs the merged spec mentions (for example rows it replaces or builds on; IDs that aren't holdout tests are ignored),
+- tests tagged `@golden`.
+
+Every `fullRegressEvery`-th merge (default 5) runs every test instead. The merges since the last full run are counted in `state/<app>.regress-count.json`; any full run, including `blindforge regress` by hand, resets the count. Failures go into the same issue either way; an affected run says so in the issue and in the log, and a passing affected run doesn't close the issue (only a full run can show that everything passes). Set `regressWorkers` to run regression runs with more Playwright workers.
+
 ### Flaky tests
 
 - **Lint and type-check**: the holdout repo's `npm run lint` (in [`templates/holdout`](templates/holdout)) runs ESLint rules that reject patterns that make tests flaky (fixed sleeps, reads that don't wait, `networkidle`, `force: true`), then `tsc --noEmit`, which catches mistakes such as calling a helper that only exists inside another test. The holdout agent has to pass it.
@@ -277,7 +287,9 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `exceptions` | Paths that are never auto-merged. A trailing `/` means a directory. |
 | `contractDeletionPaths` | Paths where deleting lines blocks auto-merge. Pure additions are fine. |
 | `holdoutScope` | `targeted` (default): a build runs this spec's tests plus `@golden`. `all`: every test |
-| `regressAfterMerge` | After an auto-merge and deploy, run `blindforge regress` (default `false`) |
+| `regressAfterMerge` | After an auto-merge and deploy, run a regression. `"affected"`: the merged spec's tests, tests the spec mentions, and `@golden`. `"full"` (or `true`): every test. `false` (default): none |
+| `fullRegressEvery` | With `regressAfterMerge: "affected"`, every this many merges run every test instead (default 5, 0 = only by hand or at the end of a queue) |
+| `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |
 | `repeatCheck` | After a pass, run this spec's tests this many more times without retries (default 3, 0 = off) |
 | `timeoutsMinutes` | Time limits for `agent`, `gates`, `holdout` and `regress` (the full run; default 3× `holdout`) |
 | `syncIgnorePaths` | Globs (`**`, `*`, `?`) for base-branch changes that don't need a re-score. If the base moves during a build and only these paths changed (and the hidden tests didn't), the base is merged in without scoring again (default `["specs/**", "docs/**", "design/**", "**/*.md"]`; `[]` = always re-score) |
