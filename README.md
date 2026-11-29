@@ -225,6 +225,15 @@ blindforge doesn't count network or Docker problems against the AI.
 - If an install fails, or the app never becomes healthy, blindforge retries once. If it fails again, it stops without using up an AI attempt and comments on the issue.
 - Dependency caches live in named volumes and are reused between runs. The AI gets its own cache volume, separate from everyone else's.
 
+### Stalled builds
+
+A frozen Docker, a Mac that went to sleep, or an AI that stopped producing output would otherwise keep a build waiting for hours. blindforge stops such a build within minutes instead:
+
+- **Time limits per phase.** Each phase (the AI, the gates, the holdout, the test writer, the full regression run) has its own limit (`timeouts`). A phase that runs over is stopped and tried once more; if it runs over again, the build stops as an infrastructure failure.
+- **Output watchdog.** While a phase runs, blindforge watches its output (and, for the holdout, `progress.jsonl` and the report). If nothing grows for `stallMinutes` (10), the phase is stopped and handled the same way as running over its limit.
+- **Docker check.** Before each phase, blindforge checks that Docker answers (`docker info`, then a throwaway container). If either takes more than 30 seconds, the build stops right away with "Docker is not responding".
+- **No sleep.** On macOS, `build`, `run`, `holdout`, `resume` and `regress` start `caffeinate -is -w <pid>`, which keeps the Mac awake until blindforge exits. Turn it off with `caffeinate: false`.
+
 ### Running builds side by side
 
 You can run builds for different issues of the same app at the same time (separate `blindforge build` processes). Each build has its own containers, clones and reports. Pick issues that don't depend on each other; blindforge doesn't check that.
@@ -307,14 +316,17 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `fullRegressEvery` | With `regressAfterMerge: "affected"`, every this many merges run every test instead (default 5, 0 = only by hand or at the end of a queue) |
 | `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |
 | `repeatCheck` | After a pass, run this spec's tests this many more times without retries (default 3, 0 = off) |
-| `timeoutsMinutes` | Time limits for `agent`, `gates`, `holdout` and `regress` (the full run; default 3× `holdout`) |
 | `syncIgnorePaths` | Globs (`**`, `*`, `?`) for base-branch changes that don't need a re-score. If the base moves during a build and only these paths changed (and the hidden tests didn't), the base is merged in without scoring again (default `["specs/**", "docs/**", "design/**", "**/*.md"]`; `[]` = always re-score) |
+| `timeouts` | Time limits in minutes per phase: `agent` (30), `gates` (15), `holdout` (20), `holdoutWriter` (20, the test-writing AI) and `regress` (45, the full run). Set only the ones you want to change. The older key `timeoutsMinutes` still works; `timeouts` wins where both set a phase |
+| `stallMinutes` | Stop a phase whose output hasn't grown for this many minutes (default 10, `0` = off) |
+| `caffeinate` | On macOS, keep the Mac awake while `build`, `run`, `holdout`, `resume` and `regress` run (default `true`) |
 
 ## Limitations
 
 - Issue dependencies (GitHub's "Blocked by") are not checked before a build.
 - Builds can run side by side, but blindforge doesn't decide which issues are safe to run together (see "Running builds side by side").
 - Hidden tests are Playwright-only, so the app must be reachable over HTTP.
+- The output watchdog can't tell a frozen Docker from a phase that is quiet on purpose: an AI waiting on a long command, or a hanging test, also stops after `stallMinutes`. Raise it if your phases are often quiet that long. A gates run that hangs twice counts as an infrastructure failure, not as a failed attempt.
 
 ## License
 
