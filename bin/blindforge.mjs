@@ -35,7 +35,7 @@ import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
-import { checkDocker, keepAwake, stallMinutes, STALL_SCRIPT, timeouts, watchEnv } from "./stall.mjs";
+import { checkDocker, dockerFailed, keepAwake, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -235,14 +235,17 @@ const collisionWarning = (ids) =>
 
 // Failure in the factory's infrastructure (network, Docker, etc.). Stop without using up the AI's attempts
 class InfraError extends Error {}
-const timedOut = (res) => res?.error?.code === "ETIMEDOUT";
 // Per-phase time limits in minutes (`timeouts` in the app config; see bin/stall.mjs for the defaults)
 const minutes = (ctx, key) => timeouts(ctx.app)[key];
 // The holdout's time limit. The full regression run (`regress`) runs every test, so it has its own, longer limit
 const holdoutMinutes = (ctx) => minutes(ctx, ctx.issue === "regress" ? "regress" : "holdout");
-// Cut off by the phase's time limit, or by the output watchdog (compose's `watch`)
-const stopped = (res) => timedOut(res) || Boolean(res?.stalled);
-const stopReason = (res, limit) => res?.stalled ? `produced no output for ${res.stalled} minutes` : `did not finish within ${limit} minutes`;
+// Before retrying a run that docker itself failed (exit 125), wait for Docker to answer again; stop if it doesn't
+function awaitDocker(res) {
+  if (!dockerFailed(res)) return;
+  log("Docker could not run the container (exit 125). Checking that Docker answers before retrying…");
+  const down = waitForDocker({ image: cachesReady ? "blindforge-agent" : undefined });
+  if (down) throw new InfraError(down);
+}
 
 const render = (template, vars) =>
   readFileSync(join(ROOT, "prompts", template), "utf8").replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] ?? "");
@@ -325,7 +328,7 @@ function runAgent(ctx, prompt, attempt, service = "agent") {
   const limit = minutes(ctx, service === "holdout-writer" ? "holdoutWriter" : "agent");
   let res;
   try {
-    // Cut off by the time limit or the output watchdog: try once more, then stop as an infrastructure failure
+    // Cut off by the time limit or the output watchdog, or docker's own error: try once more, then stop as an infrastructure failure
     for (let i = 1; ; i++) {
       res = compose(
         ctx,
@@ -342,6 +345,7 @@ function runAgent(ctx, prompt, attempt, service = "agent") {
       log(`${service} ${stopReason(res, limit)}, so it was stopped.${i === 1 ? " Retrying" : ""}`);
       compose(ctx, ["--profile", service, "down"], { capture: true });
       if (i >= 2) throw new InfraError(`${service} ${stopReason(res, limit)} twice. Log: ${ctx.reportDir}/agent.jsonl`);
+      awaitDocker(res);
     }
   } finally {
     closeSync(out);
@@ -402,6 +406,7 @@ function runGates(ctx) {
       compose(ctx, ["--profile", "gates", "down"], { capture: true });
       why = stopReason(res, minutes(ctx, "gates"));
       log(`gates ${why} (Docker may have stopped answering, or a test may be hanging).${i === 1 ? " Retrying" : ""}`);
+      if (i === 1) awaitDocker(res);
       continue;
     }
     if (res.status !== 97) return res.status === 0;
@@ -448,6 +453,7 @@ function runHoldout(ctx, { grep, args, label } = {}) {
       : res.status === 97 ? "holdout dependency install failed"
       : "the app did not start (e.g. dependency install failed)";
     log(`Could not run the holdout: ${why} (infrastructure).${i === 1 ? " Retrying" : ""}`);
+    if (i === 1) awaitDocker(res);
   }
   throw new InfraError(`Could not run the holdout twice. App log: ${ctx.reportDir}/app.log`);
 }

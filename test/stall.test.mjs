@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DEFAULT_TIMEOUTS, lastActivity, STALL_SCRIPT, stallMinutes, timeouts, watchEnv } from "../bin/stall.mjs";
+import { DEFAULT_TIMEOUTS, dockerFailed, lastActivity, STALL_SCRIPT, stallMinutes, stopped, stopReason, timeouts, waitForDocker, watchEnv } from "../bin/stall.mjs";
 
 test("timeouts: defaults, the old timeoutsMinutes key, and timeouts over it", () => {
   assert.deepEqual(timeouts({}), DEFAULT_TIMEOUTS);
@@ -93,4 +93,37 @@ test("watchdog: a timeout from spawnSync stops the command too", () => {
   });
   assert.equal(res.error?.code, "ETIMEDOUT");
   assert.ok(Date.now() - started < 10_000);
+});
+
+test("stopped: time limit, watchdog and docker's own error (exit 125) are infrastructure; the command's own exit codes are not", () => {
+  assert.equal(stopped({ status: 125 }), true);
+  assert.equal(dockerFailed({ status: 125 }), true);
+  assert.equal(stopped({ status: null, error: { code: "ETIMEDOUT" } }), true);
+  assert.equal(stopped({ status: 1, stalled: 10 }), true);
+  for (const status of [0, 1, 2, 97, 124, 126, 127, 137]) assert.equal(stopped({ status }), false, `exit ${status}`);
+  assert.equal(stopped(undefined), false);
+  assert.match(stopReason({ status: 125 }, 30), /exit 125/);
+  assert.match(stopReason({ status: 1, stalled: 10 }, 30), /no output for 10 minutes/);
+  assert.match(stopReason({ error: { code: "ETIMEDOUT" } }, 30), /within 30 minutes/);
+});
+
+test("waitForDocker: returns as soon as Docker answers, or gives up with the error after waitMs", () => {
+  let t = 0;
+  const clock = { now: () => t, sleep: (ms) => { t += ms; } };
+  // Answers on the third check
+  let calls = 0;
+  const comesBack = () => (++calls < 3 ? "Docker is not responding" : null);
+  assert.equal(waitForDocker({ waitMs: 60_000, intervalMs: 10_000, check: comesBack, ...clock }), null);
+  assert.equal(calls, 3);
+  // Never answers: stops after waitMs with the error
+  t = 0; calls = 0;
+  const neverBack = () => { calls++; return "Docker is not responding (`docker info` failed: x)"; };
+  const down = waitForDocker({ waitMs: 60_000, intervalMs: 10_000, check: neverBack, ...clock });
+  assert.match(down, /^Docker is not responding .*Waited 1 minutes/);
+  assert.equal(calls, 7);
+  assert.ok(t <= 60_000);
+  // Passes the image on to the check
+  let seen;
+  waitForDocker({ image: "img", check: (o) => { seen = o.image; return null; }, ...clock });
+  assert.equal(seen, "img");
 });
