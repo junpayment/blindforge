@@ -40,9 +40,17 @@ regressAfterMerge: false
 # After a pass, run this spec's tests this many more times without retries (0 turns it off)
 repeatCheck: 3
 
-timeoutsMinutes:
-  agent: 90
-  gates: 30
-  holdout: 30
-  # the full regression run (`blindforge regress`); default 3x holdout
-  regress: 90
+# Time limits in minutes per phase. A phase that runs over is tried once more, then the build stops
+# as an infrastructure failure. Set only the ones you want to change (older configs may call this timeoutsMinutes)
+timeouts:
+  agent: 30
+  gates: 15
+  holdout: 20
+  # the AI that writes the hidden tests
+  holdoutWriter: 20
+  # the full regression run (`blindforge regress`)
+  regress: 45
+# Stop a phase whose output hasn't grown for this many minutes (0 turns it off)
+stallMinutes: 10
+# On macOS, keep the Mac awake while a build runs (caffeinate)
+caffeinate: true

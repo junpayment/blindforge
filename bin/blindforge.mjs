@@ -28,12 +28,14 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
+import { checkDocker, keepAwake, stallMinutes, STALL_SCRIPT, timeouts, watchEnv } from "./stall.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -234,12 +236,13 @@ const collisionWarning = (ids) =>
 // Failure in the factory's infrastructure (network, Docker, etc.). Stop without using up the AI's attempts
 class InfraError extends Error {}
 const timedOut = (res) => res?.error?.code === "ETIMEDOUT";
-const minutes = (ctx, key) => ctx.app.timeoutsMinutes?.[key];
+// Per-phase time limits in minutes (`timeouts` in the app config; see bin/stall.mjs for the defaults)
+const minutes = (ctx, key) => timeouts(ctx.app)[key];
 // The holdout's time limit. The full regression run (`regress`) runs every test, so it has its own, longer limit
-// (timeoutsMinutes.regress; default 3x the holdout limit)
-const holdoutMinutes = (ctx) => ctx.issue === "regress"
-  ? (ctx.app.timeoutsMinutes?.regress ?? (minutes(ctx, "holdout") ? minutes(ctx, "holdout") * 3 : undefined))
-  : minutes(ctx, "holdout");
+const holdoutMinutes = (ctx) => minutes(ctx, ctx.issue === "regress" ? "regress" : "holdout");
+// Cut off by the phase's time limit, or by the output watchdog (compose's `watch`)
+const stopped = (res) => timedOut(res) || Boolean(res?.stalled);
+const stopReason = (res, limit) => res?.stalled ? `produced no output for ${res.stalled} minutes` : `did not finish within ${limit} minutes`;
 
 const render = (template, vars) =>
   readFileSync(join(ROOT, "prompts", template), "utf8").replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] ?? "");
@@ -262,7 +265,14 @@ function prepareCaches() {
   cachesReady = true;
 }
 
-function compose(ctx, args, { capture = false, stdio, timeoutMin } = {}) {
+// watch: check that Docker answers first, and cut the command off when its output (and the files listed, if an array)
+// stop growing for stallMinutes. The result then has `stalled` set to those minutes
+let watchSeq = 0;
+function compose(ctx, args, { capture = false, stdio, timeoutMin, watch } = {}) {
+  if (watch) {
+    const down = checkDocker({ image: cachesReady ? "blindforge-agent" : undefined });
+    if (down) throw new InfraError(down);
+  }
   prepareCaches();
   const env = {
     ...process.env,
@@ -278,14 +288,22 @@ function compose(ctx, args, { capture = false, stdio, timeoutMin } = {}) {
     ...ctx.extraEnv,
   };
   const base = ["compose", "-f", join(ROOT, "compose.yaml"), "-p", ctx.project];
-  const res = spawnSync("docker", [...base, ...args], {
-    env,
+  const stallMin = watch ? stallMinutes(ctx.app) : 0;
+  const marker = stallMin ? join(tmpdir(), `blindforge-stall-${process.pid}-${++watchSeq}`) : null;
+  const quick = args.includes("down") || (args.includes("logs") && !args.includes("-f"));
+  const res = spawnSync(stallMin ? process.execPath : "docker", stallMin ? [STALL_SCRIPT, "docker", ...base, ...args] : [...base, ...args], {
+    env: stallMin ? { ...env, ...watchEnv({ stallMs: stallMin * 60_000, files: Array.isArray(watch) ? watch : [], marker }) } : env,
     encoding: "utf8",
     stdio: stdio ?? (capture ? ["ignore", "pipe", "pipe"] : "inherit"),
     maxBuffer: 64 * 1024 * 1024,
     // Without a limit, a call to a Docker that has stopped answering waits forever. Calls with no limit of their own get 3 hours
-    timeout: (timeoutMin ?? 180) * 60_000,
+    // (down and logs, which run after a phase is cut off, get 5 minutes)
+    timeout: (timeoutMin ?? (quick ? 5 : 180)) * 60_000,
   });
+  if (marker && existsSync(marker)) {
+    res.stalled = stallMin;
+    rmSync(marker, { force: true });
+  }
   // `run --rm` removes the container but leaves the project network behind. Left to pile up, they exhaust Docker's address pool
   // and new networks fail with "non-overlapping IPv4 address pool", so clean up every time.
   // down sometimes keeps the network in projects whose services all have profiles, so remove it directly by name.
@@ -304,22 +322,26 @@ function runAgent(ctx, prompt, attempt, service = "agent") {
   log(`attempt ${attempt}: ${service} is working…`);
   const out = openSync(join(ctx.reportDir, "agent.jsonl"), "w");
   const err = openSync(join(ctx.reportDir, "agent.stderr"), "w");
+  const limit = minutes(ctx, service === "holdout-writer" ? "holdoutWriter" : "agent");
   let res;
   try {
-    res = compose(
-      ctx,
-      [
-        "--profile", service, "run", "--rm", "-T", service,
-        "claude", "-p", prompt,
-        "--dangerously-skip-permissions",
-        "--max-turns", String(ctx.app.agent.maxTurns),
-        "--output-format", "stream-json", "--verbose",
-      ],
-      { stdio: ["ignore", out, err], timeoutMin: minutes(ctx, "agent") },
-    );
-    if (timedOut(res)) {
-      log(`${service} did not finish within ${minutes(ctx, "agent")} minutes, so it was stopped`);
+    // Cut off by the time limit or the output watchdog: try once more, then stop as an infrastructure failure
+    for (let i = 1; ; i++) {
+      res = compose(
+        ctx,
+        [
+          "--profile", service, "run", "--rm", "-T", service,
+          "claude", "-p", prompt,
+          "--dangerously-skip-permissions",
+          "--max-turns", String(ctx.app.agent.maxTurns),
+          "--output-format", "stream-json", "--verbose",
+        ],
+        { stdio: ["ignore", out, err], timeoutMin: limit, watch: true },
+      );
+      if (!stopped(res)) break;
+      log(`${service} ${stopReason(res, limit)}, so it was stopped.${i === 1 ? " Retrying" : ""}`);
       compose(ctx, ["--profile", service, "down"], { capture: true });
+      if (i >= 2) throw new InfraError(`${service} ${stopReason(res, limit)} twice. Log: ${ctx.reportDir}/agent.jsonl`);
     }
   } finally {
     closeSync(out);
@@ -368,22 +390,25 @@ function commitWorkspace(ctx, attempt) {
 }
 
 function runGates(ctx) {
+  let why = "dependency install failed (network or similar)";
   for (let i = 1; i <= 2; i++) {
     setStatus({ stage: "gates" });
     log("gates: lint / types / unit / E2E");
     const res = compose(ctx, ["--profile", "gates", "run", "--rm", "-T", "gates"], {
-      capture: true, timeoutMin: minutes(ctx, "gates"),
+      capture: true, timeoutMin: minutes(ctx, "gates"), watch: true,
     });
     writeFileSync(join(ctx.reportDir, "gates.log"), `${res.stdout}\n--- stderr ---\n${res.stderr}`);
-    if (timedOut(res)) {
+    if (stopped(res)) {
       compose(ctx, ["--profile", "gates", "down"], { capture: true });
-      log(`gates did not finish within ${minutes(ctx, "gates")} minutes (a test may be hanging)`);
-      return false;
+      why = stopReason(res, minutes(ctx, "gates"));
+      log(`gates ${why} (Docker may have stopped answering, or a test may be hanging).${i === 1 ? " Retrying" : ""}`);
+      continue;
     }
     if (res.status !== 97) return res.status === 0;
+    why = "dependency install failed (network or similar)";
     log(`gates: dependency install failed (infrastructure).${i === 1 ? " Retrying" : ""}`);
   }
-  throw new InfraError(`gates dependency install failed twice (network or similar). Log: ${ctx.reportDir}/gates.log`);
+  throw new InfraError(`gates failed twice: ${why}. Log: ${ctx.reportDir}/gates.log`);
 }
 
 function runHoldout(ctx, { grep, args, label } = {}) {
@@ -403,7 +428,7 @@ function runHoldout(ctx, { grep, args, label } = {}) {
     let res;
     try {
       res = compose(ctx, ["--profile", "holdout", "up", "--build", "--abort-on-container-exit", "--exit-code-from", "holdout"], {
-        capture: true, timeoutMin: holdoutMinutes(ctx),
+        capture: true, timeoutMin: holdoutMinutes(ctx), watch: [progress, report],
       });
     } finally {
       const logs = compose(ctx, ["--profile", "holdout", "logs", "--no-color", "--no-log-prefix", "app"], { capture: true });
@@ -419,7 +444,7 @@ function runHoldout(ctx, { grep, args, label } = {}) {
       // Stop the loop, but don't auto-merge; send it to a human instead (holdoutEmpty in finish)
       return { passed: summary.every((x) => x.status === "passed"), empty: summary.length === 0, summary };
     }
-    const why = timedOut(res) ? `did not finish within ${holdoutMinutes(ctx)} minutes`
+    const why = stopped(res) ? stopReason(res, holdoutMinutes(ctx))
       : res.status === 97 ? "holdout dependency install failed"
       : "the app did not start (e.g. dependency install failed)";
     log(`Could not run the holdout: ${why} (infrastructure).${i === 1 ? " Retrying" : ""}`);
@@ -446,7 +471,7 @@ function listHoldoutIds(ctx) {
     { ...ctx, workspace: ctx.holdout },
     ["--profile", "holdout-writer", "run", "--rm", "holdout-writer", "sh", "-c",
       "npm ci --silent && BASE_URL=http://localhost:8787 npx playwright test --list"],
-    { capture: true },
+    { capture: true, timeoutMin: minutes(ctx, "holdoutWriter"), watch: true },
   );
   if (res.status !== 0) throw new Error(`Could not list the holdout tests:\n${res.stdout}\n${res.stderr}`);
   return new Set([...res.stdout.matchAll(/› ([A-Z]+\d+) /g)].map((m) => m[1]));
@@ -635,7 +660,7 @@ function lintHoldout(ctx) {
   const res = compose(
     { ...ctx, workspace: ctx.holdout },
     ["--profile", "holdout-writer", "run", "--rm", "holdout-writer", "sh", "-c", "npm ci --silent && npm run --if-present lint"],
-    { capture: true },
+    { capture: true, timeoutMin: minutes(ctx, "holdoutWriter"), watch: true },
   );
   return { ok: res.status === 0, output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim() };
 }
@@ -1657,12 +1682,16 @@ if (cmd === "status") {
   await statusTui(ROOT, { once: rest.includes("--once") });
 } else if (cmd === "queue") {
   const { queueMain } = await import("./queue.mjs");
+  // Keep the Mac awake between builds too (e.g. while waiting for a dependency)
+  if (rest[0]) keepAwake(loadApp(rest[0]));
   queueMain(ROOT, rest, { loadApp }).then((code) => process.exit(code), (e) => {
     console.error(e.message);
     process.exit(1);
   });
 } else if (commands[cmd] && rest.length === (cmd === "deploy" || cmd === "regress" ? 1 : 2)) {
   if (cmd !== "preview") startStatus(cmd, loadApp(rest[0]), rest[1] ?? "main");
+  // Long commands keep a Mac awake (caffeinate) until they exit
+  if (["build", "run", "holdout", "resume", "regress", "queue"].includes(cmd)) keepAwake(loadApp(rest[0]));
   commands[cmd](...rest).then(
     (code) => {
       setStatus({ stage: "done", result: code === 0 ? "ok" : "failed", finishedAt: new Date().toISOString() });
