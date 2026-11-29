@@ -382,7 +382,7 @@ export function appSettings(root, app) {
     try { cfg = parseYaml(readFileSync(file, "utf8")) ?? {}; } catch { /* a broken config: defaults */ }
     break;
   }
-  return { stallMinutes: stallMinutes(cfg), regressAfterMerge: cfg.regressAfterMerge === true };
+  return { stallMinutes: stallMinutes(cfg), regressAfterMerge: Boolean(cfg.regressAfterMerge) && cfg.regressAfterMerge !== "false" };
 }
 
 // Queue files (state/<app>-queue-<ts>.json) written by `blindforge queue`, if any
