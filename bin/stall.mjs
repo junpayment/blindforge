@@ -64,6 +64,35 @@ export function checkDocker({ image, timeoutMs = 30_000 } = {}) {
   return null;
 }
 
+// Exit code docker itself uses when it could not run the container (e.g. Docker Desktop restarted mid-run).
+// Not the command's own failure, so it never counts against the AI's attempts
+export const DOCKER_ERROR_EXIT = 125;
+export const timedOut = (res) => res?.error?.code === "ETIMEDOUT";
+export const dockerFailed = (res) => res?.status === DOCKER_ERROR_EXIT;
+
+// Was a phase's run cut off by something other than the command itself: its time limit, the output watchdog
+// (compose's `watch`), or docker's own error. Such a run is retried once, and then stops as an infrastructure failure
+export const stopped = (res) => timedOut(res) || Boolean(res?.stalled) || dockerFailed(res);
+export function stopReason(res, limit) {
+  if (res?.stalled) return `produced no output for ${res.stalled} minutes`;
+  if (dockerFailed(res)) return `could not be run by Docker (exit ${DOCKER_ERROR_EXIT}; Docker may have restarted)`;
+  return `did not finish within ${limit} minutes`;
+}
+
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// After docker's own error, give Docker a little time to come back (a Docker Desktop restart takes a minute or two):
+// call checkDocker until it answers or waitMs runs out. Returns null when Docker answers, or the last error
+export function waitForDocker({ image, waitMs = 3 * 60_000, intervalMs = 15_000, check = checkDocker, sleep = sleepSync, now = Date.now } = {}) {
+  const until = now() + waitMs;
+  for (;;) {
+    const down = check({ image });
+    if (!down) return null;
+    if (now() + intervalMs > until) return `${down}. Waited ${Math.round(waitMs / 6_000) / 10} minutes for it to come back`;
+    sleep(intervalMs);
+  }
+}
+
 // On macOS, keep the machine (and its disk) awake until this process exits. `caffeinate: false` in the app config turns it off
 export function keepAwake(app) {
   if (process.platform !== "darwin" || app?.caffeinate === false) return false;
