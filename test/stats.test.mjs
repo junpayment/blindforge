@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   computeStats, dur, errorCause, failureCause, ghIssueInfo, humanStopOf, isWaitLine, median, parseArgs, parseRun, percentile, phaseOf,
-  readRuns, renderStats, statsMain, width,
+  readRuns, renderStats, statsMain, width, parseTime, isIsoTime, compareSplit, computeCompare, renderCompare, blindforgeCommit, localTime,
 } from "../bin/stats.mjs";
 
 // Synthetic runs of an imaginary app "sample-app" (IDs A1, A2 …), minutes from T0
@@ -270,7 +270,7 @@ test("renderStats prints every KPI; parseArgs; statsMain reads a state dir and p
   assert.equal(parseArgs(["sample-app"], now).since, now - 7 * DAY);
   assert.equal(parseArgs(["sample-app", "--since", "3d"], now).since, now - 3 * DAY);
   assert.deepEqual(parseArgs(["sample-app", "--since", "2026-03-01", "--json", "--gh", "--state-dir", "/x"], now),
-    { app: "sample-app", since: Date.parse("2026-03-01"), json: true, gh: true, stateDir: "/x" });
+    { app: "sample-app", since: Date.parse("2026-03-01"), until: null, compare: null, json: true, gh: true, stateDir: "/x" });
   assert.throws(() => parseArgs([], now), /usage/);
   assert.throws(() => parseArgs(["a", "--since", "someday"], now), /not a date/);
   assert.throws(() => parseArgs(["a", "--bogus"], now), /unknown option/);
@@ -358,4 +358,129 @@ test("parseRun / computeStats: waits for build and heavy slots end the phase bef
   assert.match(text, /^8\. スロット待ち/m);
   assert.match(text, /heavy スロット\s+12m \/ 6m \/ 2/);
   assert.match(renderStats(computeStats(ALL, { app: "sample-app", since: T0, now: NOW })), /heavy スロット\s+0s \/ - \/ 0/);
+});
+
+test("parseTime / parseArgs: --since and --until take an ISO date-time (local without a zone), a date or <N>d", () => {
+  const now = Date.parse("2026-03-10T00:00:00Z");
+  assert.equal(parseTime("2026-01-02T13:40", now, "--since"), new Date(2026, 0, 2, 13, 40).getTime());
+  assert.equal(parseTime("2026-01-02T13:40Z", now, "--since"), Date.UTC(2026, 0, 2, 13, 40));
+  assert.equal(parseTime("2026-01-02T13:40:30+09:00", now, "--since"), Date.UTC(2026, 0, 2, 4, 40, 30));
+  assert.equal(parseTime("2026-01-02", now, "--since"), Date.UTC(2026, 0, 2));
+  assert.equal(parseTime("3d", now, "--until"), now - 3 * DAY);
+  assert.throws(() => parseTime("someday", now, "--until"), /--until: not a date/);
+  for (const v of ["2026-01-02", "2026-01-02T13:40", "2026-01-02T13:40:00Z"]) assert.equal(isIsoTime(v), true, v);
+  for (const v of ["main", "abc1234", "HEAD~3", "v1.2.3", "2026-13-45"]) assert.equal(isIsoTime(v), false, v);
+
+  const o = parseArgs(["sample-app", "--since", "2026-03-01T09:00Z", "--until", "2026-03-02T09:00Z", "--compare", "abc1234"], now);
+  assert.deepEqual([o.since, o.until, o.compare], [Date.UTC(2026, 2, 1, 9), Date.UTC(2026, 2, 2, 9), "abc1234"]);
+  assert.throws(() => parseArgs(["a", "--since", "2026-03-02", "--until", "2026-03-01"], now), /before --since/);
+  assert.throws(() => parseArgs(["a", "--compare"], now), /needs a value/);
+  assert.equal(localTime(new Date(2026, 0, 2).toISOString()), "2026-01-02");
+  assert.equal(localTime(new Date(2026, 0, 2, 13, 40).toISOString()), "2026-01-02 13:40");
+});
+
+test("computeStats: --until ends the window", () => {
+  const s = computeStats(ALL, { app: "sample-app", since: T0, until: T0 + 90 * MIN, now: NOW });
+  assert.equal(s.leadTime.merged, 1); // #1 merged at 21; #2 merges at 100, after the window
+  assert.equal(s.runs.total, 2); // #1's and #2's builds
+  assert.equal(s.until, iso(90));
+  assert.equal(s.now, new Date(NOW).toISOString());
+  assert.equal(s.humanWait.count, 1); // the draft stop at 34
+});
+
+test("compare by time: runs split at the time; issues with runs on both sides count on neither side", () => {
+  const at150 = compareSplit(iso(150), { git: () => assert.fail("no git for a time") });
+  assert.equal(at150.by, "time");
+  const c = computeCompare(ALL, at150, { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual([c.before.runs.total, c.after.runs.total], [3, 3]);
+  assert.deepEqual([c.before.leadTime.merged, c.after.leadTime.merged], [2, 0]);
+  assert.deepEqual([c.before.wastedAttempts.attempts, c.after.wastedAttempts.attempts], [4, 4]);
+  assert.deepEqual([c.before.straddling, c.after.straddling], [0, 0]);
+  assert.equal(c.split.at, iso(150));
+
+  // At 50, #2's build is before and its resume after
+  const c50 = computeCompare(ALL, compareSplit(iso(50), {}), { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual([c50.before.straddling, c50.after.straddling], [1, 1]);
+  assert.deepEqual(c50.before.issues.map((i) => i.issue), ["1"]);
+  assert.equal(c50.after.issues.some((i) => i.issue === "2"), false);
+  assert.equal(c50.before.wastedAttempts.attempts, 1 + 3); // run-level numbers still count #2's build
+  assert.deepEqual(c50.before.humanWait.byKind, { draft: 1 }); // the wait belongs to the run that stopped
+  assert.deepEqual(c50.after.humanWait.byKind, { approval: 1 });
+});
+
+test("compare by commit: a run's recorded commit decides, by ancestry checked once per commit; else the commit's time", () => {
+  const withCommit = (r, c) => ({ ...r, blindforgeCommit: c });
+  const runs = [
+    withCommit(firstPass, "aaa"), withCommit(draft, "aaa"), // before: aaa doesn't include the ref
+    withCommit(resumed, "bbb"), // after, although it started before the ref's time
+    infra, // no commit: started at 200, before the ref's time (300)
+    withCommit(running, "zzz"), // git doesn't know zzz: by time, 300 → after
+    withCommit(exception, "bbb"),
+  ];
+  const calls = [];
+  const git = (args) => {
+    calls.push(args.join(" "));
+    if (args[0] === "log") {
+      if (args.at(-1) !== "abc1234") throw Object.assign(new Error("bad revision"), { status: 128 });
+      return `${iso(300).replace(".000Z", "Z")}\n`;
+    }
+    const commit = args.at(-1);
+    if (commit === "bbb") return "";
+    throw Object.assign(new Error("no"), { status: commit === "aaa" ? 1 : 128 });
+  };
+  const split = compareSplit("abc1234", { git });
+  assert.equal(split.by, "commit");
+  assert.equal(split.at, Date.parse(iso(300)));
+  const c = computeCompare(runs, split, { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual(c.before.issues.map((i) => i.issue).sort(), ["1", "3"]);
+  assert.deepEqual(c.after.issues.map((i) => i.issue).sort(), ["4", "5"]);
+  assert.equal(c.before.straddling, 1); // #2: build on aaa, resume on bbb
+  assert.deepEqual([c.before.runs.total, c.after.runs.total], [3, 3]);
+  const ancestry = calls.filter((x) => x.startsWith("merge-base"));
+  assert.deepEqual(ancestry.sort(), ["merge-base --is-ancestor abc1234 aaa", "merge-base --is-ancestor abc1234 bbb", "merge-base --is-ancestor abc1234 zzz"]);
+  assert.deepEqual(c.split, { by: "commit", ref: "abc1234", at: iso(300) });
+
+  assert.throws(() => compareSplit("nope", { git }), /not an ISO time or a commit/);
+});
+
+test("renderCompare: before / after / change with arrows, narrow, and (n small) for merge-based numbers", () => {
+  const c = computeCompare(ALL, compareSplit(iso(150), {}), { app: "sample-app", since: T0, now: NOW });
+  const text = renderCompare(c);
+  assert.match(text, /前後の境目: /);
+  assert.match(text, /runs: 前 3 \/ 後 3/);
+  assert.match(text, /試行の数\s+4\s+4\s+0 →/);
+  assert.match(text, /無駄になった試行\s+75%\s+25%\s+-50pt ↓/);
+  assert.match(text, /^\s+agent\s+\S+\s+\S+\s+[-+]?\S+ [↑↓→]$/m);
+  assert.match(text, /^\s+マージ\s+2\s+0\s+-2 ↓  \(n small\)$/m);
+  assert.match(text, /リードタイム 中央値\s+\S+\s+-\s+-  \(n small\)/);
+  for (const line of text.split("\n")) assert.ok(width(line) <= 72, line);
+
+  // statsMain --compare --json prints both sides
+  const dir = mkdtempSync(join(tmpdir(), "stats-test-"));
+  try {
+    ALL.forEach((r, i) => writeFileSync(join(dir, `r${i}.json`), JSON.stringify(r)));
+    let printed = "";
+    statsMain("/nonexistent", ["sample-app", "--since", iso(0), "--compare", iso(150), "--json", "--state-dir", dir], { now: NOW, out: (s) => (printed = s) });
+    const j = JSON.parse(printed);
+    assert.deepEqual(Object.keys(j), ["split", "before", "after"]);
+    assert.equal(j.before.leadTime.merged, 2);
+    statsMain("/nonexistent", ["sample-app", "--since", iso(0), "--compare", "abc1234", "--state-dir", dir],
+      { now: NOW, out: (s) => (printed = s), git: () => `${iso(150)}\n` });
+    assert.match(printed, /前後の境目: commit abc1234/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("blindforgeCommit: the short HEAD of the checkout at root; null outside the top of a checkout", () => {
+  const root = mkdtempSync(join(tmpdir(), "bf-root-"));
+  try {
+    assert.equal(blindforgeCommit(root, { git: () => `${root}\nabc1234\n` }), "abc1234");
+    assert.equal(blindforgeCommit(root, { git: () => `${tmpdir()}\nabc1234\n` }), null); // root is inside another repository
+    assert.equal(blindforgeCommit(root, { git: () => { throw new Error("not a git repository"); } }), null);
+    assert.equal(parseRun({ ...firstPass, blindforgeCommit: "abc1234" }).commit, "abc1234");
+    assert.equal(parseRun(firstPass).commit, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

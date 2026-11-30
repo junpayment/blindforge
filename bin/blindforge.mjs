@@ -47,6 +47,7 @@ import {
   scoreReferenced,
 } from "./regress-scope.mjs";
 import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
+import { blindforgeCommit } from "./stats.mjs";
 import {
   acquireSlot, acquireSlotSync, describeHolders, HEAVY_PREFIX, heavyCount, heavyDisabled, SLOT_COMMANDS, slotCount, slotsDisabled,
 } from "./slots.mjs";
@@ -67,6 +68,9 @@ function startStatus(command, app, target) {
     command, app: app.name, target: String(target), pid: process.pid,
     startedAt, stage: "preparing", attempt: 0, maxAttempts: app.maxAttempts, events: [],
   };
+  // Which blindforge ran it, so blindforge stats --compare <commit> can tell runs before and after a change
+  const commit = blindforgeCommit(ROOT);
+  if (commit) current.blindforgeCommit = commit;
   saveStatus();
 }
 function saveStatus() {
@@ -1977,7 +1981,8 @@ async function takeBuildSlot(command, app, target) {
 
 const usage = `usage:
   blindforge status [--once]
-  blindforge stats <app> [--since <date>|<N>d] [--json] [--gh] [--state-dir <dir>]   speed and quality numbers from state/ (default: last 7 days)
+  blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--json] [--gh] [--state-dir <dir>]
+                                          speed and quality numbers from state/ (default: last 7 days); --compare: before / after
   blindforge spec <app> <issue>
   blindforge holdout <app> <issue>
   blindforge run <app> <issue>
