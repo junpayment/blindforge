@@ -42,9 +42,13 @@ const counterFile = (appName, stateDir) => join(stateDir, `${appName}.regress-co
 export function readRegressCount(appName, { stateDir = DEFAULT_STATE_DIR } = {}) {
   try {
     const data = JSON.parse(readFileSync(counterFile(appName, stateDir), "utf8"));
-    return { mergesSinceFull: Number.isInteger(data.mergesSinceFull) ? data.mergesSinceFull : 0, lastFullAt: data.lastFullAt ?? null };
+    return {
+      mergesSinceFull: Number.isInteger(data.mergesSinceFull) ? data.mergesSinceFull : 0,
+      lastFullAt: data.lastFullAt ?? null,
+      lastPassAt: data.lastPassAt ?? null,
+    };
   } catch {
-    return { mergesSinceFull: 0, lastFullAt: null };
+    return { mergesSinceFull: 0, lastFullAt: null, lastPassAt: null };
   }
 }
 
@@ -69,9 +73,11 @@ export function planRegressAfterMerge(app, { stateDir = DEFAULT_STATE_DIR } = {}
   return every > 0 && mergesSinceFull >= every ? "full" : "affected";
 }
 
-// Record that a full regression run finished (pass or fail; its failures went into the issue)
-export function noteFullRegress(appName, { stateDir = DEFAULT_STATE_DIR, at = new Date().toISOString() } = {}) {
-  writeRegressCount(appName, { mergesSinceFull: 0, lastFullAt: at }, stateDir);
+// Record that a full regression run finished (pass or fail; its failures went into the issue).
+// passed: everything passed, so lastPassAt moves too (the regress triage lists the changes since then for the judge)
+export function noteFullRegress(appName, { stateDir = DEFAULT_STATE_DIR, at = new Date().toISOString(), passed = false } = {}) {
+  const { lastPassAt } = readRegressCount(appName, { stateDir });
+  writeRegressCount(appName, { mergesSinceFull: 0, lastFullAt: at, lastPassAt: passed ? at : lastPassAt }, stateDir);
 }
 
 // True when regressAfterMerge is on and some merges have not been covered by a full run yet

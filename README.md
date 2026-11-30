@@ -117,7 +117,7 @@ blindforge preview my-app <PR>    # run a PR in a container at http://127.0.0.1:
 | `holdout` | Writes a hidden test for every acceptance-criteria ID. Then checks that every ID has a test and that the tests run against the unimplemented app. The writer reviews why each test fails (or already passes) there, and fixes the tests that fail for the wrong reason. The run against the unimplemented app uses more Playwright workers (`unimplementedCheckWorkers`), and after the review only the tests whose IDs the revision added or changed run again, keeping the earlier results for the rest (all of them run again when a shared helper, a hook or a non-test file changed). | Automatic |
 | `run` | Implements the issue. It refuses to start unless every ID already has a hidden test. | Automatic. It stops for you on exception paths, zero tests, or after `maxAttempts` failures. A run that is still improving at `maxAttempts` (fewer failing hidden tests than its best earlier attempt, only tests the judge just fixed left, or the gates passing again) gets one more attempt at a time, up to `extraAttempts` more. |
 | `build` | `holdout`, then `run` | |
-| `regress` | Runs every hidden test against the base branch, outside of any build. Failures go into one issue on the app repo (IDs and spec numbers only) | — |
+| `regress` | Runs every hidden test against the base branch, outside of any build. Failures go into one issue on the app repo (IDs and spec numbers only), and the judge triages them (`regressTriage`): outdated tests are fixed in the holdout, regressions become app issues, spec problems become spec PRs | Holdout fixes: automatic. Regression issues and spec PRs: you |
 | `resume` | Continues from the issue's open draft PR: brings in the base branch (e.g. a corrected spec), updates the tests if the spec changed, re-scores the existing implementation, and keeps fixing. If the code, the hidden tests, the test selection and the spec are all exactly as they were at the issue's last score (e.g. resuming right after "Finished without passing"), that score is reused instead of running the gates and the holdout again (`reuseScores`) | Same as `run` |
 | `deploy` | Tags `main` and creates a GitHub Release | |
 
@@ -222,6 +222,20 @@ Running every test after every merge gets slow as the tests grow, and the next b
 - tests tagged `@golden`.
 
 Every `fullRegressEvery`-th merge (default 5) runs every test instead. The merges since the last full run are counted in `state/<app>.regress-count.json`; any full run, including `blindforge regress` by hand, resets the count. Failures go into the same issue either way; an affected run says so in the issue and in the log, and a passing affected run doesn't close the issue (only a full run can show that everything passes). Set `regressWorkers` to run regression runs with more Playwright workers.
+
+#### Triaging a failing regression
+
+After a series of specs that redesign earlier ones, most failures in a full regression are tests that a later spec made outdated (its table of changes to earlier criteria), a few are test-procedure bugs, and a few are real regressions. Sorting them is the judge's job, so a failing regression run (full or affected, also the one after a merge) asks it (`regressTriage`, on by default):
+
+1. The failing IDs, without HARNESS and the tests of unmerged issues, go to the judge in batches of at most 15, grouped by spec, against the base branch and every spec. The judge prompt gets a regress-mode section: there is no implementation in flight, `implementation` means a regression on the base branch, and it is given the changes on the base branch since the last full run that passed (`lastPassAt` in `state/<app>.regress-count.json`; the latest 15 commits when there is none) to name the change it suspects.
+2. What happens per verdict:
+   - `test`: the test writer fixes the tests in the holdout repo (the same path as a build's judge fix: lint, the holdout PR merged, with conflicts resolved against the holdout's base branch), one PR per batch. Then the fixed IDs run once more against the same base branch.
+   - `implementation`: one issue per spec on the app repo, titled `regression on main: specs/<file>.md`, with `spec: specs/<file>.md` on its first line, the IDs, the judge's behaviour-level hints (scrubbed of test details, as for the implementer) and the suspected cause. If an open issue with that title exists, it gets a comment instead. Not built automatically: build it with `blindforge build <app> <issue>` when you agree.
+   - `spec`: a spec PR with the judge's corrected spec, left for you to merge.
+   - `unsure` (or no verdict): left in the regress issue with the judge's question.
+3. The regress issue's body gets a triage table (ID, spec, verdict, outcome: the regression issue, the spec PR, whether the fixed test passes now). Test details never go into the app repo. When every failure was an outdated test that passes after the fix, a full run closes the issue and exits 0.
+
+More than `regressTriageMaxIds` failures (default 60) are not triaged: something bigger broke, and the issue says so. The judge and the test writer take no heavy slot; the re-run of the fixed tests takes one, like any holdout run. `regressTriage: false` keeps only the regress issue.
 
 ### Flaky tests
 
@@ -385,6 +399,8 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `regressAfterMerge` | After an auto-merge and deploy, run a regression. `"affected"`: the merged spec's tests, tests the spec mentions, and `@golden`. `"full"` (or `true`): every test. `false` (default): none |
 | `fullRegressEvery` | With `regressAfterMerge: "affected"`, every this many merges run every test instead (default 5, 0 = only by hand or at the end of a queue) |
 | `regressSkipUnmerged` | Leave the tests of specs whose issue is still open out of a regression's verdict, issue and flaky ledger (default `true`; one `gh issue list` per run) |
+| `regressTriage` | When a regression run fails, have the judge triage the failures: fix outdated tests in the holdout, open an issue per spec for regressions, open spec PRs (default `true`, `false` = only the regress issue; see "Triaging a failing regression") |
+| `regressTriageMaxIds` | Don't triage a regression run with more failures than this (default 60, `0` = no limit) |
 | `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |
 | `unimplementedCheckWorkers` | Playwright `--workers` for the holdout writer's run against the unimplemented app (a number or a percentage such as `"50%"`; default 4). Those tests mostly wait for timeouts, so more workers than the scoring runs is fine. Scoring and regression runs are unaffected |
 | `gatesRetryUnrelated` | When the gates fail only on e2e (Playwright) tests, or unit tests (vitest, jest) that timed out, in files the attempt didn't change, run the gates once more; a pass then counts, and the tests go into the flaky ledger (default `true`, `false` = off) |
