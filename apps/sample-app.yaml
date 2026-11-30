@@ -43,6 +43,8 @@ repeatCheck: 3
 # gatesRetryUnrelated: true
 # When resume merges the base branch and it conflicts, have the AI resolve it (false: stop for a human)
 # resolveConflicts: true
+# On resume, reuse the last score when nothing that affects it changed (false: always score again)
+# reuseScores: true
 
 # Time limits in minutes per phase. A phase that runs over is tried once more, then the build stops
 # as an infrastructure failure. Set only the ones you want to change (older configs may call this timeoutsMinutes)

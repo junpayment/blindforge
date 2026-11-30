@@ -26,7 +26,7 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
+  appendFileSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { decideRescore } from "./sync-paths.mjs";
+import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
 import { mergeBase } from "./conflicts.mjs";
 import { allUnrelated, flakyItem, gatesFeedback, parsePlaywrightFailures } from "./gates-flaky.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
@@ -791,8 +792,15 @@ async function regress(appName, { affected } = {}) {
   }
 }
 
-// Gates, then the holdout. skipGates re-scores the same commit after only the tests changed
-function score(ctx, { skipGates = false } = {}) {
+// Gates, then the holdout. skipGates re-scores the same commit after only the tests changed.
+// Every score leaves a record, so `resume` can reuse it when nothing that affects the score changed (bin/score-cache.mjs)
+function score(ctx, opts) {
+  const result = scoreNow(ctx, opts);
+  recordScore(ctx, result);
+  return result;
+}
+
+function scoreNow(ctx, { skipGates = false } = {}) {
   if (!skipGates && !runGatesRetryingUnrelated(ctx)) {
     return { gates: false, passed: false, empty: false, ids: [], failures: gatesFeedback(parsePlaywrightFailures(readGatesLog(ctx))) };
   }
@@ -807,6 +815,59 @@ function score(ctx, { skipGates = false } = {}) {
     }
   }
   return { gates: true, passed, empty, ids, failures: `Failed holdout scenarios: ${ids.join(", ") || "(no result)"}` };
+}
+
+// ---- Reusing a score on resume ----
+// state/scores/<app>-issue-<n>.json: the last score of the issue, with what was scored (the key)
+const scoreRecordFile = (ctx) => join(STATE_DIR, "scores", `${ctx.app.name}-issue-${ctx.issue}.json`);
+
+// What a score of the workspace as it is now would depend on
+function currentScoreKey(ctx, { requireClean = false } = {}) {
+  let specHash = null;
+  try { specHash = hashText(readFileSync(join(ctx.workspace, ctx.target.file), "utf8")); } catch { /* no spec: no key */ }
+  return scoreKey({
+    workspaceTree: gitTree(ctx.workspace, { requireClean }),
+    holdoutTree: gitTree(ctx.holdout),
+    selection: { grep: buildScope(ctx).grep ?? "(all)", repeatCheck: ctx.app.repeatCheck ?? 3 },
+    specHash,
+  });
+}
+
+function recordScore(ctx, result) {
+  if (typeof ctx.issue !== "number" || !reusableResult(result)) return;
+  try {
+    const key = currentScoreKey(ctx);
+    if (!key) return;
+    const head = (dir) => sh("git", ["-C", dir, "rev-parse", "HEAD"]);
+    const record = makeRecord({ key, result, head: head(ctx.workspace), holdoutCommit: head(ctx.holdout), reportDir: ctx.reportDir });
+    mkdirSync(dirname(scoreRecordFile(ctx)), { recursive: true });
+    writeFileSync(scoreRecordFile(ctx), JSON.stringify(record, null, 2));
+  } catch (e) {
+    log(`Could not record the score (${e.message.split("\n")[0]}). Carrying on`);
+  }
+}
+
+// The last score's result when the workspace, the hidden tests, the test selection and the spec are all as they
+// were then; null otherwise (score as usual). Its reports are copied into ctx.reportDir, as if it had just run
+function reuseScore(ctx) {
+  let record = null;
+  try { record = parseRecord(readFileSync(scoreRecordFile(ctx), "utf8")); } catch { /* none yet */ }
+  const enabled = ctx.app.reuseScores !== false;
+  const decision = decideReuse({ record, key: enabled && record ? currentScoreKey(ctx, { requireClean: true }) : null, enabled });
+  if (!decision.reuse) {
+    if (record && enabled) log(`Scoring again: ${decision.reason} since the score from ${record.at}`);
+    return null;
+  }
+  // The judge and the feedback read the reports of the attempt, so they have to be there
+  const from = record.reportDir;
+  if (!from || !existsSync(from) || (record.result.gates && !existsSync(join(from, "report.json")))) {
+    log(`Scoring again: the reports of the score from ${record.at} are gone`);
+    return null;
+  }
+  cpSync(from, ctx.reportDir, { recursive: true });
+  if (existsSync(`${from}-repeat`)) cpSync(`${from}-repeat`, `${ctx.reportDir}-repeat`, { recursive: true });
+  writeFileSync(join(ctx.reportDir, "reused-score.json"), JSON.stringify({ from, at: record.at }, null, 2));
+  return { record, result: { ...record.result, ids: [...record.result.ids] } };
 }
 
 // ---- Builds running side by side ----
@@ -936,14 +997,21 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
     ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}`);
     mkdirSync(ctx.reportDir, { recursive: true });
 
+    let result = null;
     if (scoreFirst && attempt === 1) {
-      log(`attempt ${attempt}: scoring the existing implementation`);
+      const reused = reuseScore(ctx);
+      if (reused) {
+        result = reused.result;
+        log(`attempt ${attempt}: reusing the score from ${reused.record.at} (nothing changed since): ${describeResult(result)}`);
+      } else {
+        log(`attempt ${attempt}: scoring the existing implementation`);
+      }
     } else {
       runAgent(ctx, prompt, attempt);
       commitWorkspace(ctx, attempt);
     }
 
-    let result = score(ctx);
+    result ??= score(ctx);
     if (result.passed) {
       log(result.empty ? `attempt ${attempt}: gates passed. The holdout has 0 scenarios` : `attempt ${attempt}: passed`);
       const next = await passedOn(ctx, result);
