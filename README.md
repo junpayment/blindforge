@@ -113,7 +113,7 @@ blindforge preview my-app <PR>    # run a PR in a container at http://127.0.0.1:
 | Command | What it does | Who merges |
 |---|---|---|
 | `spec` | Drafts a spec from the issue. If the spec PR is already open, it applies your unaddressed review comments. | You |
-| `holdout` | Writes a hidden test for every acceptance-criteria ID. Then checks that every ID has a test and that the tests run against the unimplemented app. The writer reviews why each test fails (or already passes) there, and fixes the tests that fail for the wrong reason. | Automatic |
+| `holdout` | Writes a hidden test for every acceptance-criteria ID. Then checks that every ID has a test and that the tests run against the unimplemented app. The writer reviews why each test fails (or already passes) there, and fixes the tests that fail for the wrong reason. The run against the unimplemented app uses more Playwright workers (`unimplementedCheckWorkers`), and after the review only the tests whose IDs the revision added or changed run again, keeping the earlier results for the rest (all of them run again when a shared helper, a hook or a non-test file changed). | Automatic |
 | `run` | Implements the issue. It refuses to start unless every ID already has a hidden test. | Automatic. It stops for you on exception paths, zero tests, or after `maxAttempts` failures. |
 | `build` | `holdout`, then `run` | |
 | `regress` | Runs every hidden test against the base branch, outside of any build. Failures go into one issue on the app repo (IDs and spec numbers only) | — |
@@ -354,6 +354,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `regressAfterMerge` | After an auto-merge and deploy, run a regression. `"affected"`: the merged spec's tests, tests the spec mentions, and `@golden`. `"full"` (or `true`): every test. `false` (default): none |
 | `fullRegressEvery` | With `regressAfterMerge: "affected"`, every this many merges run every test instead (default 5, 0 = only by hand or at the end of a queue) |
 | `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |
+| `unimplementedCheckWorkers` | Playwright `--workers` for the holdout writer's run against the unimplemented app (a number or a percentage such as `"50%"`; default 4). Those tests mostly wait for timeouts, so more workers than the scoring runs is fine. Scoring and regression runs are unaffected |
 | `gatesRetryUnrelated` | When the gates fail only on e2e (Playwright) tests in files the attempt didn't change, run the gates once more; a pass then counts, and the tests go into the flaky ledger (default `true`, `false` = off) |
 | `resolveConflicts` | When `resume`, or a build whose base branch moved, merges the base branch and it conflicts, have the AI resolve the conflicts (keeping both sides' changes). The AI may only change the conflicted files: its changes to any other file are put back as git merged them, and logged. Then blindforge checks that the merge is committed with no conflict markers left; if not, the merge is aborted and blindforge stops as before (default `true`, `false` = always stop for a human) |
 | `judgeAfter` | Ask the judge once the same hidden tests failed in this many attempts in a row (default 1: right after the first failing attempt; 2: only when the same IDs fail twice in a row) |
