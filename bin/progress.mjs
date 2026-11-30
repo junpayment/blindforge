@@ -23,6 +23,11 @@ const STAGES_BY_COMMAND = {
 // Stages that show only when they happened (or, for regress, when the app turns it on)
 const OPTIONAL = new Set(["judge", "regress"]);
 
+// Readable names for stages stored as short keys in the state file (others are shown as they are).
+// waiting-slot: for a build slot before the run starts; waiting-heavy: for a heavy slot before gates / holdout / regress
+const STAGE_LABELS = { "waiting-slot": "waiting for slot", "waiting-heavy": "waiting (heavy)" };
+export const stageLabel = (stage) => STAGE_LABELS[stage] ?? stage ?? "";
+
 const at = (iso) => new Date(iso).getTime();
 const firstLine = (s) => String(s ?? "").replace(/\x1b\[[0-9;]*m/g, "").split("\n")[0];
 const idList = (s) => s.split(",").map((x) => x.trim()).filter((x) => x && x !== "-");

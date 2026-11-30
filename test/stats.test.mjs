@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  computeStats, dur, errorCause, failureCause, ghIssueInfo, humanStopOf, median, parseArgs, parseRun, percentile, phaseOf,
+  computeStats, dur, errorCause, failureCause, ghIssueInfo, humanStopOf, isWaitLine, median, parseArgs, parseRun, percentile, phaseOf,
   readRuns, renderStats, statsMain, width,
 } from "../bin/stats.mjs";
 
@@ -320,4 +320,42 @@ test("parseRun / computeStats: attempts beyond maxAttempts are counted like any 
   assert.equal(s.wastedAttempts.attempts, 5);
   assert.match(renderStats(s), /maxAttempts 超えの追加\s+1 回（1 run）/);
   assert.doesNotMatch(renderStats(computeStats(ALL, { app: "sample-app", since: T0, now: NOW })), /maxAttempts 超え/);
+});
+
+test("parseRun / computeStats: waits for build and heavy slots end the phase before them and count toward no phase", () => {
+  const raw = runFile("build", 9, 0, [
+    [0, "waiting for a free build slot (2 in use: #7 build, #8 resume; at most 2 at once)"],
+    [10, "got build slot 1/2 after waiting 10m"],
+    [10, "issue #9: a thing"],
+    [11, "attempt 1: agent is working…"],
+    [21, "waiting for a heavy slot for gates (1 in use: #7 gates; at most 1 at once)"],
+    [26, "still waiting for a heavy slot for gates (5m; in use: #7 gates)"],
+    [28, "got heavy slot 1/1 for gates after waiting 7m"],
+    [28, "gates: lint / types / unit / E2E"],
+    [31, "waiting for a heavy slot for holdout (1 in use: #8 holdout; at most 1 at once)"],
+    [33, "got heavy slot 1/1 for holdout after waiting 2m"],
+    [33, "holdout: acceptance tests (2 IDs of specs/009-thing.md + @golden)"],
+    [36, "attempt 1: passed"],
+  ], { end: 37 });
+  Object.assign(raw, { slotWaitMs: 10 * MIN, heavyWaitMs: 9 * MIN });
+  const r = parseRun(raw);
+  assert.deepEqual(r.phases.map((p) => [p.phase, (p.end - p.start) / MIN]), [["agent", 10], ["gates", 3], ["holdout", 3]]);
+  assert.equal(r.slotWaitMs, 10 * MIN);
+  assert.equal(r.heavyWaitMs, 9 * MIN);
+  assert.deepEqual(r.incidents, []);
+  for (const m of ["waiting for a heavy slot for gates (x)", "still waiting for a heavy slot for regress (5m)", "got heavy slot 2/2 for holdout after waiting 1m",
+    "waiting for a free build slot (x)", "got build slot 1/2 after waiting 3m"]) assert.equal(isWaitLine(m), true, m);
+  assert.equal(isWaitLine("gates: lint / types / unit / E2E"), false);
+
+  // Every run of the app counts (regress too); runs that never waited don't
+  const regress = runFile("regress", "main", 40, [[40, "regress: every hidden test against example/app@abc"]], { end: 50 });
+  regress.heavyWaitMs = 3 * MIN;
+  const s = computeStats([raw, regress, firstPass], { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual(s.slotWait.build, { runs: 1, totalMs: 10 * MIN, medianMs: 10 * MIN });
+  assert.deepEqual(s.slotWait.heavy, { runs: 2, totalMs: 12 * MIN, medianMs: 6 * MIN });
+  assert.equal(s.phases.gates.totalMs, (3 + 3) * MIN); // this run's 3 min + firstPass's 3 min, no wait in them
+  const text = renderStats(s);
+  assert.match(text, /^8\. スロット待ち/m);
+  assert.match(text, /heavy スロット\s+12m \/ 6m \/ 2/);
+  assert.match(renderStats(computeStats(ALL, { app: "sample-app", since: T0, now: NOW })), /heavy スロット\s+0s \/ - \/ 0/);
 });
