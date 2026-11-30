@@ -37,6 +37,10 @@ regressAfterMerge: false
 # fullRegressEvery: 5
 # Playwright --workers for regression runs (unset: the holdout's own setting)
 # regressWorkers: 4
+# Ask the judge (test, implementation or spec?) right after the first attempt that fails hidden tests (1),
+# or only once the same tests fail in this many attempts in a row. Skip the early judge above judgeMaxIds failures
+# judgeAfter: 1
+# judgeMaxIds: 12
 # After a pass, run this spec's tests this many more times without retries (0 turns it off)
 repeatCheck: 3
 # When the gates fail only on e2e tests in files the attempt didn't change, run the gates once more (false turns it off)

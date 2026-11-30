@@ -22,6 +22,11 @@ test("classify: events map to stages", () => {
   assert.deepEqual(classify("attempt 1: failed — Failed holdout scenarios: A1, B22"),
     { stage: "attempt", attempt: 1, result: "failed", ids: ["A1", "B22"] });
   assert.equal(classify("attempt 1: failed — Failed: gates (one of lint)").gatesFailed, true);
+  // The judge's start line, old (two in a row) and new (after the first failing attempt)
+  for (const why of ["failed in two attempts in a row", "failed in attempt 1", "failed in 3 attempts in a row"]) {
+    assert.equal(classify(`judge: A1 ${why}. Asking the judge whether the test, the implementation or the spec is wrong`).stage, "judge");
+  }
+  assert.equal(classify("judge: not asking after attempt 1: 13 tests failed").stage, undefined);
   assert.deepEqual(classify("judge: test A1 / implementation - / spec - / unsure -").verdict,
     { test: ["A1"], implementation: [], spec: [], unsure: [] });
   assert.equal(classify("Merged: https://example.com/pull/1").stage, "deploy");
