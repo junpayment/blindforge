@@ -16,6 +16,22 @@ test("the judge treats an older test that the current spec changes as outdated",
   assert.match(judge, /the test is outdated: verdict `test`, and update it to the current spec\./);
 });
 
+test("the judge writes a behaviour-level hint for every implementation verdict", () => {
+  const judge = prompt("judge.md");
+  assert.match(judge, /a \*\*behaviour-level hint\*\*, required for every `implementation` ID/);
+  assert.match(judge, /\*\*Steps\*\*: what the user does, in spec terms/);
+  assert.match(judge, /\*\*Observed\*\*: what happened, with the magnitude from the failure message/);
+  assert.match(judge, /\*\*Required\*\*: what the spec requires\. Quote the acceptance criterion/);
+  assert.match(judge, /\*\*Where to look\*\*: 1 to 3 likely areas in the app/);
+  assert.match(judge, /test code, selectors or locator strings, test helper names, test file paths/);
+  assert.match(judge, /any number or threshold that appears only in the test and not in the spec/);
+});
+
+test("the judge sees the hints already given, and the fix prompt has a place for hints", () => {
+  assert.match(prompt("judge.md"), /\{\{priorHints\}\}/);
+  assert.match(prompt("fix.md"), /\{\{hints\}\}/);
+});
+
 test("the conflict prompt has a place for the holdout's note", () => {
   assert.match(prompt("resolve-conflicts.md"), /\{\{note\}\}/);
 });
