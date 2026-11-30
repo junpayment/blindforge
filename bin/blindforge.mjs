@@ -438,6 +438,18 @@ function runHoldout(ctx, { grep, args, label } = {}) {
     } finally {
       const logs = compose(ctx, ["--profile", "holdout", "logs", "--no-color", "--no-log-prefix", "app"], { capture: true });
       writeFileSync(join(ctx.reportDir, "app.log"), logs.stdout ?? "");
+      // Keep what's needed to tell why a run produced no report: the test runner's own output, each container's exit
+      // code and whether it was killed for memory, and compose's output. All of it is gone after down
+      const runner = compose(ctx, ["--profile", "holdout", "logs", "--no-color", "--no-log-prefix", "holdout"], { capture: true });
+      writeFileSync(join(ctx.reportDir, "holdout.log"), runner.stdout ?? "");
+      const ps = compose(ctx, ["--profile", "holdout", "ps", "-a", "-q"], { capture: true });
+      const ids = (ps.stdout ?? "").split("\n").filter(Boolean);
+      const states = ids.length
+        ? spawnSync("docker", ["inspect", "--format", "{{.Name}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", ...ids], { encoding: "utf8", timeout: 60_000 }).stdout ?? ""
+        : "";
+      writeFileSync(join(ctx.reportDir, "compose.log"),
+        `exit: ${res?.status ?? "-"} signal: ${res?.signal ?? "-"} error: ${res?.error?.code ?? "-"}\n` +
+        `containers:\n${states}\n--- stdout ---\n${res?.stdout ?? ""}\n--- stderr ---\n${res?.stderr ?? ""}`);
       compose(ctx, ["--profile", "holdout", "down"], { capture: true });
     }
     // When a run is cut off by the timeout, the redirect target report.json is left empty.
@@ -455,7 +467,7 @@ function runHoldout(ctx, { grep, args, label } = {}) {
     log(`Could not run the holdout: ${why} (infrastructure).${i === 1 ? " Retrying" : ""}`);
     if (i === 1) awaitDocker(res);
   }
-  throw new InfraError(`Could not run the holdout twice. App log: ${ctx.reportDir}/app.log`);
+  throw new InfraError(`Could not run the holdout twice. Logs: ${ctx.reportDir}/compose.log (exit codes, memory kills), holdout.log, app.log`);
 }
 
 function exceptionHits(ctx) {
