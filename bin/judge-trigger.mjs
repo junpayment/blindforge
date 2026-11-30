@@ -17,16 +17,34 @@
 export const DEFAULT_JUDGE_AFTER = 1;
 export const DEFAULT_JUDGE_MAX_IDS = 12;
 export const DEFAULT_JUDGE_MAX_CALLS = 3;
+export const DEFAULT_JUDGE_ESCALATE_AFTER = 2;
 
 const wholeAtLeast = (v, min) => Number.isInteger(v) && v >= min;
 
-// The app's settings. judgeMaxIds 0 = no limit. judgeMaxCalls 1 = once per run (the old behaviour)
+// The app's settings. judgeMaxIds 0 = no limit. judgeMaxCalls 1 = once per run (the old behaviour).
+// judgeEscalateAfter 0 = never escalate
 export function judgeSettings(app) {
   return {
     judgeAfter: wholeAtLeast(app?.judgeAfter, 1) ? app.judgeAfter : DEFAULT_JUDGE_AFTER,
     judgeMaxIds: wholeAtLeast(app?.judgeMaxIds, 0) ? app.judgeMaxIds : DEFAULT_JUDGE_MAX_IDS,
     judgeMaxCalls: wholeAtLeast(app?.judgeMaxCalls, 1) ? app.judgeMaxCalls : DEFAULT_JUDGE_MAX_CALLS,
+    judgeEscalateAfter: wholeAtLeast(app?.judgeEscalateAfter, 0) ? app.judgeEscalateAfter : DEFAULT_JUDGE_ESCALATE_AFTER,
   };
+}
+
+// Escalation: an ID the judge already blamed on the implementation `judgeEscalateAfter` times (counted across runs
+// through the hints ledger, see implementationCounts in bin/judge-hints.mjs) and that still fails. Repeated
+// "implementation" answers with ever more detailed hints that the implementer can't act on are a sign the test's
+// procedure itself may be wrong (e.g. it acts on an element outside the viewport and Playwright's auto-scroll makes
+// the "jump" it then measures), so the judge is told to re-derive the test's steps from the spec before blaming the
+// implementation again.
+// ids: the failing IDs being judged now. counts: { <id>: times judged "implementation" so far }.
+// Returns [{ id, times }] in the order of ids
+export function escalatedIds(ids, counts = {}, { judgeEscalateAfter = DEFAULT_JUDGE_ESCALATE_AFTER } = {}) {
+  if (!wholeAtLeast(judgeEscalateAfter, 1)) return [];
+  return [...new Set(ids)]
+    .filter((id) => id !== "HARNESS" && (counts[id] ?? 0) >= judgeEscalateAfter)
+    .map((id) => ({ id, times: counts[id] }));
 }
 
 // Where the n-th judge call of a run works: its own report dir and holdout branches, so nothing a previous call
