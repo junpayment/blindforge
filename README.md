@@ -206,7 +206,7 @@ A build doesn't run all the hidden tests. It runs **this spec's tests plus the g
 
 It also runs the tests of other specs whose IDs the spec mentions (`scoreReferenced`, on by default; the same tests `regressAfterMerge: "affected"` adds), so when a spec changes a criterion of an earlier spec, the earlier test meets it before the merge: the holdout writer updates such tests when it writes the new spec's tests, and the judge marks one it missed as an outdated test (`test`) instead of leaving it to fail in the regression after the merge.
 
-Breakage elsewhere is caught by `blindforge regress <app>`, which runs every test against the base branch. Run it after merges or on a schedule (cron, launchd, a CI job), or set `regressAfterMerge: true` to run it automatically after every auto-merge. A failing regression doesn't change the build's result; it opens (or comments on) one issue on the app repo.
+Breakage elsewhere is caught by `blindforge regress <app>`, which runs every test against the base branch. Run it after merges or on a schedule (cron, launchd, a CI job), or set `regressAfterMerge: true` to run it automatically after every auto-merge. A failing regression doesn't change the build's result; it opens (or comments on) one issue on the app repo. Tests of a spec whose issue (`issue: #<n>`) is still open, such as a build in progress whose tests are already in the holdout, still run but are left out of the verdict, the issue and the flaky ledger, and the run says how many it left out (`regressSkipUnmerged: false` counts them).
 
 #### Narrowing the regression after a merge
 
@@ -363,6 +363,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `scoreReferenced` | With `holdoutScope: targeted`, a build also runs the tests of other specs whose IDs the spec mentions, and the holdout writer updates those whose criteria the spec changes (default `true`, `false` = only this spec's tests plus `@golden`) |
 | `regressAfterMerge` | After an auto-merge and deploy, run a regression. `"affected"`: the merged spec's tests, tests the spec mentions, and `@golden`. `"full"` (or `true`): every test. `false` (default): none |
 | `fullRegressEvery` | With `regressAfterMerge: "affected"`, every this many merges run every test instead (default 5, 0 = only by hand or at the end of a queue) |
+| `regressSkipUnmerged` | Leave the tests of specs whose issue is still open out of a regression's verdict, issue and flaky ledger (default `true`; one `gh issue list` per run) |
 | `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |
 | `unimplementedCheckWorkers` | Playwright `--workers` for the holdout writer's run against the unimplemented app (a number or a percentage such as `"50%"`; default 4). Those tests mostly wait for timeouts, so more workers than the scoring runs is fine. Scoring and regression runs are unaffected |
 | `gatesRetryUnrelated` | When the gates fail only on e2e (Playwright) tests, or unit tests (vitest, jest) that timed out, in files the attempt didn't change, run the gates once more; a pass then counts, and the tests go into the flaky ledger (default `true`, `false` = off) |
