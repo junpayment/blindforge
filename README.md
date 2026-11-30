@@ -193,7 +193,7 @@ It's the only role that sees both the implementation and the tests, and it decid
 | Verdict | What happens next |
 |---|---|
 | **test**: the spec is clear and the test doesn't check what it says | The test writer gets only how the test differs from the spec (never how the implementation behaves), fixes the tests, and the fix is merged into the holdout repo. The same implementation is re-scored without spending an attempt |
-| **implementation**: the spec is clear and the code doesn't do it | The next fix prompt gets spec-grounded hints (never test code or errors) |
+| **implementation**: the spec is clear and the code doesn't do it | The judge writes a behaviour-level hint per ID: what the user does, what happened (with the numbers from the failure, e.g. "the page jumps by about 900 px"), the spec's criterion quoted, and 1–3 areas of the app to check. Never test code, selectors, helper names or thresholds that are only in the test; sentences that look like test code (`getBy…`, `locator(`, `page.…`, `expect(`, `*.spec.ts`, …) are dropped before it's passed on, with one log line. Every later fix prompt carries the latest hint of each ID still failing. The hints are kept in `state/judge-hints/<app>-issue-<n>.json`, so `resume` passes them on too (a new `build` starts without them), and a later judge call about the same ID sees the earlier hints and has to be more specific |
 | **spec**: ambiguous, wrong, or contradicting another spec | The judge proposes a corrected spec as a PR for a human, and the implementation stops as a draft. After the spec PR is merged, `blindforge resume` brings it in, updates the tests for the changed rows, and continues |
 | **unsure** | Stops as a draft with the judge's question for a human |
 

@@ -29,7 +29,7 @@ import {
   appendFileSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
@@ -37,6 +37,7 @@ import { diffFiles, mergeResults, planUnimplementedCheck, unimplementedCheckArgs
 import { checkNote } from "./agent-check.mjs";
 import { decideExtension, extraAttemptsSetting } from "./extend-attempts.mjs";
 import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
+import { emptyLedger, latestHints, parseHintLedger, priorHintsNote, recordHints, renderHints, serializeHintLedger, stillFailing } from "./judge-hints.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
@@ -538,6 +539,34 @@ function saveConfirmedReal(ctx) {
     writeFileSync(confirmedRealFile(ctx), serializeConfirmedReal(ctx.confirmedReal));
   } catch (e) {
     log(`gates: could not save the tests that failed on a re-run (${e.message.split("\n")[0]}). Carrying on`);
+  }
+}
+
+// The judge's hints for the implementer, kept across `resume` of the issue: state/judge-hints/<app>-issue-<n>.json
+// (bin/judge-hints.mjs). A new build of the issue starts without them
+const hintLedgerFile = (ctx) => join(STATE_DIR, "judge-hints", `${ctx.app.name}-issue-${ctx.issue}.json`);
+
+function loadHintLedger(ctx, { carryOver }) {
+  if (typeof ctx.issue !== "number") return emptyLedger();
+  if (!carryOver) {
+    rmSync(hintLedgerFile(ctx), { force: true });
+    return emptyLedger();
+  }
+  let text = "";
+  try { text = readFileSync(hintLedgerFile(ctx), "utf8"); } catch { /* none yet */ }
+  const ledger = parseHintLedger(text);
+  const ids = Object.keys(ledger.ids);
+  if (ids.length) log(`judge: from an earlier run, hints for ${ids.join(", ")}`);
+  return ledger;
+}
+
+function saveHintLedger(ctx) {
+  if (typeof ctx.issue !== "number") return;
+  try {
+    mkdirSync(dirname(hintLedgerFile(ctx)), { recursive: true });
+    writeFileSync(hintLedgerFile(ctx), serializeHintLedger(ctx.hintLedger));
+  } catch (e) {
+    log(`judge: could not save the hints (${e.message.split("\n")[0]}). Carrying on`);
   }
 }
 
@@ -1158,6 +1187,8 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
   let attempt = 0;
   // Tests that failed again on a re-run of the gates: kept for the rest of the run, and across `resume`
   ctx.confirmedReal = loadConfirmedReal(ctx, { carryOver: scoreFirst });
+  // The judge's hints, per ID: every fix prompt carries the latest one of each ID still failing (also after `resume`)
+  ctx.hintLedger = loadHintLedger(ctx, { carryOver: scoreFirst });
   for (attempt = 1; attempt <= limit; attempt++) {
     ctx.attempt = attempt;
     ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}`);
@@ -1193,7 +1224,6 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
     // failed and then the gates failed twice in a row. Not again about failures it already blamed on the
     // implementation until they kept failing (bin/judge-trigger.mjs). Also after the last attempt: a test or spec
     // verdict can still unblock the run there
-    let hints = "";
     // A resumed draft already failed repeatedly before, so its first re-score counts as a repeat
     const resumedRepeat = scoreFirst && attempt === 1 && result.gates;
     const decision = decideJudge(history, { ...settings, resumedRepeat });
@@ -1237,8 +1267,8 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
           attempt, gates: true, ids: result.ids, intermittent: result.intermittent === true, reportDir: ctx.reportDir, testFixed: outcome.tests ?? [],
         };
       }
-      hints = outcome.hints;
     }
+    const hints = renderHints(latestHints(ctx.hintLedger, stillFailing(history)));
     if (attempt === limit) {
       const ext = decideExtension(history, { attempt, maxAttempts: app.maxAttempts, extraAttempts });
       if (ext.extend) {
@@ -1333,6 +1363,7 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
   copyFileSync(join(reportDir, "report.json"), join(dir, "report.json"));
   // When the gates broke after these tests failed, show the judge the latest gates log too
   if (gatesLog && existsSync(gatesLog)) copyFileSync(gatesLog, join(dir, "gates.log"));
+  const priorHints = priorHintsNote(ctx.hintLedger ?? emptyLedger(), ids);
   writeFileSync(join(dir, "history.md"), history
     .map((h) => `- attempt ${h.attempt}: ${h.gates ? `failed ${h.ids.join(", ") || "(none)"}` : "gates failed"}`).join("\n"));
   log(`judge: ${ids.join(", ")} ${why}. Asking the judge whether the test, the implementation or the spec is wrong`);
@@ -1340,14 +1371,14 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
   const gatesNote = gatesLog
     ? "These tests failed, and the implementation attempts after that failed the gates (lint / typecheck / unit / e2e) instead. `/out/gates.log` is the latest gates output. The implementer may have bent the code toward a wrong test or spec and broken an existing check, so weigh the spec against the existing specs and checks."
     : "";
-  runAgent(jctx, render("judge.md", { specFile: ctx.target.file, ids: ids.map((id) => `- ${id}`).join("\n"), gatesNote }), "judge", "judge");
+  runAgent(jctx, render("judge.md", { specFile: ctx.target.file, ids: ids.map((id) => `- ${id}`).join("\n"), gatesNote, priorHints }), "judge", "judge");
 
   let verdict;
   try {
     verdict = JSON.parse(readFileSync(join(dir, "verdict.json"), "utf8"));
   } catch {
     log("judge: no readable verdict.json. Continuing without it");
-    return { hints: "" };
+    return {};
   }
   const pick = (v) => (verdict.ids ?? []).filter((x) => x.verdict === v && ids.includes(x.id));
   const tests = pick("test"), impls = pick("implementation"), specs = pick("spec"), unsure = pick("unsure");
@@ -1376,10 +1407,17 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
     return { stop: true, code: 1 };
   }
   const rescore = tests.length > 0 && fixTestsFromJudge(ctx, tests, dir, n);
-  const hints = impls.length > 0
-    ? ["", "A review against the spec found these requirements still unmet:", ...impls.map((x) => `- ${x.toImplementer}`), ""].join("\n")
-    : "";
-  return { rescore, hints, implementation: impls.map((x) => x.id), tests: rescore ? tests.map((x) => x.id) : [] };
+  // The hints go to the implementer on every later attempt while their IDs fail, and across `resume`
+  if (impls.length > 0 && ctx.hintLedger) {
+    const recorded = recordHints(ctx.hintLedger, impls, { attempt: ctx.attempt, run: basename(ctx.reportRoot) });
+    ctx.hintLedger = recorded.ledger;
+    saveHintLedger(ctx);
+    if (recorded.dropped.length) {
+      const which = [...new Set(recorded.dropped.map((d) => d.id))].join(", ");
+      log(`judge: dropped ${recorded.dropped.length} sentence${recorded.dropped.length === 1 ? "" : "s"} that looked like test details from the hints for ${which}`);
+    }
+  }
+  return { rescore, implementation: impls.map((x) => x.id), tests: rescore ? tests.map((x) => x.id) : [] };
 }
 
 // Test findings go to the test writer, who still can't see the implementation. It fixes the tests against the spec

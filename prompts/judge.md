@@ -16,6 +16,8 @@ You are the only role that sees both sides. The implementing AI never sees the t
 
 {{gatesNote}}
 
+{{priorHints}}
+
 ## How to decide
 
 The **spec is the contract**. Judge the test and the implementation against it, never against each other. The implementation's current behavior is not evidence of what the spec means.
@@ -36,7 +38,13 @@ A failing ID may belong to an older spec: the build also runs the tests of earli
 ## What you may say
 
 - To the **test writer** (`toWriter`, for `test`): only how the test differs from the spec. Quote the spec row or section. **Never describe the implementation**: no values it returns, no markup, no code.
-- To the **implementer** (`toImplementer`, for `implementation`): only what the spec requires that isn't met. Quote the spec. **Never mention tests**: no test code, selectors, expected values beyond what the spec itself states, or error messages.
+- To the **implementer** (`toImplementer`, for `implementation`): a **behaviour-level hint**, required for every `implementation` ID. The implementer can't see the tests, and the ID with a one-line requirement has not been enough to fix it. Derive the hint from the failure in the report and from what the test does, but say it in the spec's and the user's terms. In this order:
+  1. **Steps**: what the user does, in spec terms (screens, buttons, fields as the spec names them). E.g. "Scroll until the Save button is visible above the sticky footer, then tap the comment field."
+  2. **Observed**: what happened, with the magnitude from the failure message. E.g. "the page jumps by about 900 px", "Tab reaches 0 of the footer's controls", "the list shows 4 items".
+  3. **Required**: what the spec requires. Quote the acceptance criterion (or the section it relies on), with its ID and spec number.
+  4. **Where to look**: 1 to 3 likely areas in the app, in general terms. E.g. focus handling, scroll handlers or scrollIntoView on an element that is already visible, CSS stacking (z-index, position: fixed), DOM order and tabindex, the request sent on save, loading state.
+
+  **Never** put in the hint: test code, selectors or locator strings, test helper names, test file paths, the test's assertion or error message as text, or any number or threshold that appears only in the test and not in the spec (an observed value from the failure is fine; the test's own limit is not, unless the spec states it). blindforge drops sentences that look like test code before passing the hint on.
 - For `spec`: explain the problem in `specProblem`, then write the **whole corrected spec file** to `/out/spec.md`. Change only what's needed, keep every existing ID, and leave the rest byte-identical. If the fix belongs in a different spec file, say so in `specProblem` and don't write `/out/spec.md`.
 - For `unsure`: a concrete question for a human in `question`.
 
@@ -48,7 +56,7 @@ Write `/out/verdict.json`:
 {
   "ids": [
     { "id": "C12", "verdict": "test", "toWriter": "Spec 012 C12: after moving A down, items come back in the order B, A, C with position ascending, so the positions in that order are 1, 2, 3. The test expects [2, 1, 3]." },
-    { "id": "B7", "verdict": "implementation", "toImplementer": "Spec 015, Screens and UI contract: while saving, the Save button keeps its accessible name and gets aria-busy=\"true\"." },
+    { "id": "B7", "verdict": "implementation", "toImplementer": "Steps: on the edit screen, scroll until the Save button is visible above the sticky footer, then tap the notes field. Observed: the page jumps by about 1,200 px, so the field and the Save button leave the screen. Required (spec 015 B7): \"Focusing a field that is already visible doesn't scroll the page (±2 px)\". Where to look: focus handlers that scroll on focus, scrollIntoView calls on elements already in view, scroll restoration on re-render." },
     { "id": "D4", "verdict": "spec", "specProblem": "D4 says out-of-stock products disappear from the list, but in the sample data of spec 009 no product is out of stock in every warehouse, so nothing can disappear. Spec 009 also says the list shows every product." },
     { "id": "E2", "verdict": "unsure", "question": "…" }
   ]
