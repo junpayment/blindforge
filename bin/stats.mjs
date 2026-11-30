@@ -1,8 +1,9 @@
 // blindforge stats: speed and quality numbers from the run history in state/
 // (state/<app>-<command>-<target>-<runId>.json, the files blindforge status reads).
-// Everything here is a pure function of the run files, except readRuns (the disk) and ghIssueInfo (gh).
+// Everything here is a pure function of the run files, except readRuns (the disk), ghIssueInfo (gh) and the git calls
+// (blindforgeCommit, compareSplit), which take an injectable exec.
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 const DAY = 24 * 3600_000;
@@ -95,6 +96,7 @@ export function parseRun(raw) {
     finishedAt, done: raw?.stage === "done" || finishedAt !== null, result: raw?.result ?? null,
     attempts: [], phases: [], judges: [], humanStops: [], incidents: [], mergedAt: null, stopped: null, extensions: 0,
     slotWaitMs: waitMs(raw?.slotWaitMs), heavyWaitMs: waitMs(raw?.heavyWaitMs),
+    commit: typeof raw?.blindforgeCommit === "string" && raw.blindforgeCommit ? raw.blindforgeCommit : null,
   };
   let phase = null;
   let attempt = null;
@@ -213,21 +215,30 @@ export function issueSummary(issue, runs, { closedAt = null, now = Date.now() } 
       const next = runs.find((o) => o.startedAt > s.at)?.startedAt ?? null;
       const ends = [next, mergedAt !== null && mergedAt > s.at ? mergedAt : null].filter((t) => t !== null);
       const end = ends.length ? Math.min(...ends) : null;
-      waits.push({ issue, kind: s.kind, start: s.at, end, ms: (end ?? now) - s.at, open: end === null });
+      waits.push({ issue, kind: s.kind, start: s.at, end, ms: (end ?? now) - s.at, open: end === null, run: r });
     }
   }
   return { issue, firstStart, mergedAt, leadMs: mergedAt !== null ? mergedAt - firstStart : null, runs: runs.length, agentAttempts, firstPass, waits };
 }
 
 // Every KPI for one app. runs: raw run files (all history; the window is applied here)
+//   since / until: the window (until defaults to now; now is still what open waits are measured to)
 //   issueInfo: Map issue → { closedAt } from gh (optional)
-export function computeStats(rawRuns, { app, since, now = Date.now(), issueInfo = new Map() } = {}) {
-  const runs = rawRuns.filter((r) => r?.app === app).map(parseRun);
-  const inWindow = (t) => t !== null && t >= since && t <= now;
+//   side: (parsed run) → boolean, for one side of a before/after comparison. Run-level numbers count the runs on the side;
+//         an issue counts (lead time, first pass, attempts per merge) only if every run of it is on the side, and the
+//         issues with runs on both sides are counted in `straddling`
+export function computeStats(rawRuns, { app, since, until = null, now = Date.now(), issueInfo = new Map(), side = null } = {}) {
+  const allRuns = rawRuns.filter((r) => r?.app === app).map(parseRun);
+  const end = until ?? now;
+  const inWindow = (t) => t !== null && t >= since && t <= end;
+  const runs = side ? allRuns.filter(side) : allRuns;
 
   // Issues: merged in the window, or still open with a run in the window
-  const byIssue = groupByIssue(runs);
-  const issues = [...byIssue].map(([n, list]) => issueSummary(n, list, { closedAt: ms(issueInfo.get(n)?.closedAt), now }));
+  const byIssue = groupByIssue(allRuns);
+  const touched = (n) => byIssue.get(n).some((r) => inWindow(r.startedAt) || inWindow(r.mergedAt));
+  const straddling = side ? [...byIssue].filter(([n, list]) => touched(n) && list.some(side) && !list.every(side)).length : 0;
+  const issues = [...byIssue].filter(([, list]) => !side || list.every(side))
+    .map(([n, list]) => issueSummary(n, list, { closedAt: ms(issueInfo.get(n)?.closedAt), now }));
   const merged = issues.filter((i) => inWindow(i.mergedAt));
   const open = issues.filter((i) => i.mergedAt === null && byIssue.get(i.issue).some((r) => inWindow(r.startedAt)));
   const leads = merged.map((i) => i.leadMs);
@@ -249,7 +260,9 @@ export function computeStats(rawRuns, { app, since, now = Date.now(), issueInfo 
     phases[name] = { count: ds.length, totalMs: sum(ds), medianMs: median(ds) };
   }
 
-  const waits = issues.flatMap((i) => i.waits).filter((w) => inWindow(w.start));
+  // Waits belong to the side of the run that stopped (an issue on both sides still has its waits counted)
+  const allIssues = side ? [...byIssue].map(([n, list]) => issueSummary(n, list, { closedAt: ms(issueInfo.get(n)?.closedAt), now })) : issues;
+  const waits = allIssues.flatMap((i) => i.waits).filter((w) => inWindow(w.start) && (!side || side(w.run)));
   const closedWaits = waits.filter((w) => !w.open).map((w) => w.ms);
   const openWaits = waits.filter((w) => w.open);
   const waitKinds = {};
@@ -265,14 +278,15 @@ export function computeStats(rawRuns, { app, since, now = Date.now(), issueInfo 
   const stopped = { infra: windowRuns.filter((r) => r.stopped === "infra").length, stall: windowRuns.filter((r) => r.stopped === "stall").length };
 
   return {
-    app, since: new Date(since).toISOString(), now: new Date(now).toISOString(),
+    app, since: new Date(since).toISOString(), until: new Date(end).toISOString(), now: new Date(now).toISOString(),
     runs: { total: windowRuns.length, unfinished: windowRuns.filter((r) => !r.done).length },
+    ...(side ? { straddling } : {}),
     leadTime: { merged: merged.length, open: open.length, medianMs: median(leads), p90Ms: percentile(leads, 90) },
     firstPass: { merged: merged.length, firstPass: merged.filter((i) => i.firstPass).length, rate: share(merged.filter((i) => i.firstPass).length, merged.length) },
     attemptsPerMerged: { median: median(attemptsPer), mean: mean(attemptsPer) },
     extraAttempts: { granted: sum(windowRuns.map((r) => r.extensions)), runs: windowRuns.filter((r) => r.extensions > 0).length },
     wastedAttempts: {
-      attempts: attempts.length, wasted: wasted.length, byCause,
+      attempts: attempts.length, wasted: wasted.length, byCause, rate: share(wasted.length, attempts.length),
       share: Object.fromEntries(CAUSES.map((c) => [c, share(byCause[c], wasted.length)])),
       incidents, judgeVerdicts: { runs: judges.length, ...verdicts },
     },
@@ -301,12 +315,20 @@ const num = (x) => (x === null ? "-" : Number.isInteger(x) ? String(x) : x.toFix
 export const width = (str) => [...str].reduce((n, ch) => n + (/[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/.test(ch) ? 2 : 1), 0);
 const pad = (str, n) => str + " ".repeat(Math.max(0, n - width(str)));
 
+// 2026-03-02 (local midnight) or 2026-03-02 13:40, in local time like the times --since / --until take
+export function localTime(isoStr) {
+  const d = new Date(isoStr);
+  const p = (n) => String(n).padStart(2, "0");
+  const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return d.getHours() || d.getMinutes() ? `${day} ${p(d.getHours())}:${p(d.getMinutes())}` : day;
+}
+
 // The human-readable table (narrow: fits in ~70 columns)
 export function renderStats(s) {
   const rows = [];
   const row = (label, value) => rows.push(`  ${pad(label, 24)} ${value}`);
   const head = (t) => rows.push(`\n${t}`);
-  rows.push(`blindforge stats ${s.app}  ${s.since.slice(0, 10)} 〜 ${s.now.slice(0, 10)}  (runs ${s.runs.total}${s.runs.unfinished ? `, 途中 ${s.runs.unfinished}` : ""})`);
+  rows.push(`blindforge stats ${s.app}  ${localTime(s.since)} 〜 ${localTime(s.until ?? s.now)}  (runs ${s.runs.total}${s.runs.unfinished ? `, 途中 ${s.runs.unfinished}` : ""})`);
   head("1. リードタイム（最初の run → マージ）");
   row("マージ / 未マージ", `${s.leadTime.merged} / ${s.leadTime.open}`);
   row("中央値 / p90", `${dur(s.leadTime.medianMs)} / ${dur(s.leadTime.p90Ms)}`);
@@ -355,39 +377,175 @@ export function ghIssueInfo(repo, issues, { exec = execFileSync } = {}) {
   return info;
 }
 
+// An ISO date or date-time: 2026-03-01, 2026-03-01T13:40, 2026-03-01T13:40:00Z, 2026-03-01T13:40+09:00.
+// A date-time without a zone is local time (as Date.parse reads it); a bare date is UTC midnight (likewise)
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+export const isIsoTime = (v) => ISO_TIME.test(v) && Number.isFinite(Date.parse(v));
+
+// --since / --until: <N>d (N days before now), an ISO date or date-time, or anything else Date.parse reads
+export function parseTime(v, now, flag) {
+  const t = /^\d+d$/.test(v) ? now - parseInt(v, 10) * DAY : Date.parse(v);
+  if (!Number.isFinite(t)) throw new Error(`${flag}: not a date: ${v}`);
+  return t;
+}
+
 export function parseArgs(args, now = Date.now()) {
-  const opts = { app: null, since: now - 7 * DAY, json: false, gh: false, stateDir: null };
+  const opts = { app: null, since: now - 7 * DAY, until: null, compare: null, json: false, gh: false, stateDir: null };
+  const valued = ["--since", "--until", "--compare", "--state-dir"];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") opts.json = true;
     else if (a === "--gh") opts.gh = true;
-    else if (a === "--since" || a === "--state-dir") {
+    else if (valued.includes(a)) {
       const v = args[++i];
       if (v === undefined) throw new Error(`${a} needs a value`);
       if (a === "--state-dir") opts.stateDir = v;
-      else {
-        const t = /^\d+d$/.test(v) ? now - parseInt(v, 10) * DAY : Date.parse(v);
-        if (!Number.isFinite(t)) throw new Error(`--since: not a date: ${v}`);
-        opts.since = t;
-      }
+      else if (a === "--compare") opts.compare = v;
+      else opts[a.slice(2)] = parseTime(v, now, a);
     } else if (a.startsWith("--")) throw new Error(`unknown option: ${a}`);
     else if (!opts.app) opts.app = a;
     else throw new Error(`unexpected argument: ${a}`);
   }
-  if (!opts.app) throw new Error("usage: blindforge stats <app> [--since <date>|<N>d] [--json] [--gh] [--state-dir <dir>]");
+  if (!opts.app) throw new Error("usage: blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--json] [--gh] [--state-dir <dir>]");
+  if (opts.until !== null && opts.until < opts.since) throw new Error("--until is before --since");
   return opts;
 }
 
-// CLI: blindforge stats <app> [--since <date>] [--json] [--gh] [--state-dir <dir>]
-export function statsMain(root, args, { loadApp, now = Date.now(), out = console.log } = {}) {
+// git in the blindforge checkout. Throws like execFileSync (err.status is git's exit code)
+const gitIn = (root) => (args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+
+// The commit the blindforge checkout at root is on (short hash), for the run file. null when root isn't the top of a
+// git checkout (installed from a tarball, or inside another repository)
+export function blindforgeCommit(root, { git = gitIn(root) } = {}) {
+  try {
+    const [top, head] = git(["rev-parse", "--show-toplevel", "--short", "HEAD"]).trim().split("\n");
+    if (!head || realpathSync(top) !== realpathSync(root)) return null;
+    return head.trim();
+  } catch {
+    return null;
+  }
+}
+
+// --compare <time | commit-ish> → { by: "time"|"commit", ref, at, after(run) }
+//   A time splits by the run's start. A commit-ish of the blindforge repository splits at its committer time, except that
+//   a run that recorded its blindforgeCommit is "after" exactly when that commit includes the ref
+//   (git merge-base --is-ancestor). Each distinct run commit is checked once; one git can't place (not in this clone)
+//   falls back to the time
+export function compareSplit(value, { git }) {
+  if (isIsoTime(value)) {
+    const at = Date.parse(value);
+    return { by: "time", ref: value, at, after: (r) => r.startedAt !== null && r.startedAt >= at };
+  }
+  let at;
+  try {
+    at = Date.parse(git(["log", "-1", "--format=%cI", value]).trim());
+  } catch {
+    at = NaN;
+  }
+  if (!Number.isFinite(at)) throw new Error(`--compare: not an ISO time or a commit of the blindforge repository: ${value}`);
+  const cache = new Map();
+  const includes = (commit) => {
+    if (!cache.has(commit)) {
+      let v;
+      try {
+        git(["merge-base", "--is-ancestor", value, commit]);
+        v = true;
+      } catch (e) {
+        v = e?.status === 1 ? false : null; // 1: not an ancestor; anything else: git doesn't know the commit
+      }
+      cache.set(commit, v);
+    }
+    return cache.get(commit);
+  };
+  const after = (r) => {
+    const v = r.commit ? includes(r.commit) : null;
+    return v ?? (r.startedAt !== null && r.startedAt >= at);
+  };
+  return { by: "commit", ref: value, at, after };
+}
+
+// Both sides of --compare: { split: { by, ref, at }, before, after }
+export function computeCompare(rawRuns, split, opts) {
+  return {
+    split: { by: split.by, ref: split.ref, at: new Date(split.at).toISOString() },
+    before: computeStats(rawRuns, { ...opts, side: (r) => !split.after(r) }),
+    after: computeStats(rawRuns, { ...opts, side: (r) => split.after(r) }),
+  };
+}
+
+// Fewer merged issues than this on a side: lead time and first pass are marked "(n small)"
+export const SMALL_N = 5;
+
+// One comparison row's change: "-3m ↓", "+12pt ↑", "0 →"
+function delta(b, a, kind) {
+  if (b === null || b === undefined || a === null || a === undefined) return "-";
+  const d = a - b;
+  const arrow = d > 0 ? "↑" : d < 0 ? "↓" : "→";
+  const sign = d > 0 ? "+" : d < 0 ? "-" : "";
+  const abs = Math.abs(d);
+  const v = kind === "dur" ? (abs ? dur(abs) : "0") : kind === "pct" ? `${Math.round(abs * 100)}pt` : Number.isInteger(abs) ? String(abs) : abs.toFixed(1);
+  return `${sign}${v} ${arrow}`;
+}
+
+// The before / after table (narrow: label, before, after, change in ~60 columns).
+// Per-attempt numbers come first: they need no merges. Lead time and first pass need merged issues, so they say
+// "(n small)" when a side has fewer than SMALL_N
+export function renderCompare(c) {
+  const { before: b, after: a, split } = c;
+  const rows = [];
+  const fmt = { dur, pct, num };
+  const row = (label, bv, av, kind, note = "") =>
+    rows.push(`  ${pad(label, 24)} ${pad(fmt[kind](bv ?? null), 8)} ${pad(fmt[kind](av ?? null), 8)} ${delta(bv, av, kind)}${note}`);
+  const head = (t) => rows.push(`\n${t}`);
+  const splitLabel = split.by === "commit" ? `commit ${split.ref}（${localTime(split.at)}）` : localTime(split.at);
+  rows.push(`blindforge stats ${b.app}  ${localTime(b.since)} 〜 ${localTime(b.until)}`);
+  rows.push(`前後の境目: ${splitLabel}`);
+  rows.push(`runs: 前 ${b.runs.total} / 後 ${a.runs.total}`);
+  if (b.straddling) rows.push(`前後にまたがる issue: ${b.straddling}（マージした issue の数字に入れない）`);
+  rows.push(`\n  ${pad("", 24)} ${pad("前", 8)} ${pad("後", 8)} 差`);
+
+  head("試行（マージがなくても比べられる）");
+  row("マージ 1 件あたり 中央値", b.attemptsPerMerged.median, a.attemptsPerMerged.median, "num");
+  row("試行の数", b.wastedAttempts.attempts, a.wastedAttempts.attempts, "num");
+  row("無駄になった試行", b.wastedAttempts.rate, a.wastedAttempts.rate, "pct");
+  const label = { infra: "インフラ", stall: "無応答で停止", flaky: "flaky", gates: "gates 失敗", holdout: "holdout 失敗", other: "その他" };
+  for (const k of CAUSES) {
+    if (!b.wastedAttempts.byCause[k] && !a.wastedAttempts.byCause[k] && !["gates", "holdout"].includes(k)) continue;
+    row(`  うち ${label[k]}`, b.wastedAttempts.share[k], a.wastedAttempts.share[k], "pct");
+  }
+  head("フェーズ 1 回の中央値");
+  for (const p of PHASES) row(p, b.phases[p]?.medianMs, a.phases[p]?.medianMs, "dur");
+
+  const small = b.leadTime.merged < SMALL_N || a.leadTime.merged < SMALL_N ? "  (n small)" : "";
+  head("マージした issue");
+  row("マージ", b.leadTime.merged, a.leadTime.merged, "num", small);
+  row("リードタイム 中央値", b.leadTime.medianMs, a.leadTime.medianMs, "dur", small);
+  row("一発マージ率", b.firstPass.rate, a.firstPass.rate, "pct", small);
+
+  head("待ち・止まった run");
+  row("人待ち 中央値", b.humanWait.medianMs, a.humanWait.medianMs, "dur");
+  row("インフラで止まった run", b.stoppedByInfra.runs, a.stoppedByInfra.runs, "num");
+  row("heavy スロット待ち 合計", b.slotWait.heavy.totalMs, a.slotWait.heavy.totalMs, "dur");
+  return rows.join("\n");
+}
+
+// Issue numbers of the app's runs (for --gh)
+const issueNumbers = (raw, app) =>
+  [...new Set(raw.filter((r) => r.app === app && ISSUE_COMMANDS.has(r.command) && /^\d+$/.test(String(r.target))).map((r) => String(r.target)))];
+
+// CLI: blindforge stats <app> [--since <time>] [--until <time>] [--compare <time|commit>] [--json] [--gh] [--state-dir <dir>]
+//   git: runs git in the blindforge checkout (for --compare <commit>); injectable for tests
+export function statsMain(root, args, { loadApp, now = Date.now(), out = console.log, git = gitIn(root) } = {}) {
   const opts = parseArgs(args, now);
   const raw = readRuns(opts.stateDir ?? join(root, "state"));
-  let issueInfo = new Map();
-  if (opts.gh) {
-    const issues = [...new Set(raw.filter((r) => r.app === opts.app && ISSUE_COMMANDS.has(r.command) && /^\d+$/.test(String(r.target))).map((r) => String(r.target)))];
-    issueInfo = ghIssueInfo(loadApp(opts.app).repo, issues);
+  const issueInfo = opts.gh ? ghIssueInfo(loadApp(opts.app).repo, issueNumbers(raw, opts.app)) : new Map();
+  const base = { app: opts.app, since: opts.since, until: opts.until, now, issueInfo };
+  if (opts.compare !== null) {
+    const c = computeCompare(raw, compareSplit(opts.compare, { git }), base);
+    out(opts.json ? JSON.stringify(c, null, 2) : renderCompare(c));
+    return 0;
   }
-  const stats = computeStats(raw, { app: opts.app, since: opts.since, now, issueInfo });
+  const stats = computeStats(raw, base);
   out(opts.json ? JSON.stringify(stats, null, 2) : renderStats(stats));
   return 0;
 }

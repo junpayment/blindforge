@@ -107,6 +107,7 @@ blindforge deploy my-app          # creates a deploy-YYYYMMDD-N release
 # Watch
 blindforge status                 # live TUI (--once to print once)
 blindforge stats my-app           # speed and quality numbers over the last 7 days
+blindforge stats my-app --compare <commit>   # before / after a change to blindforge
 blindforge preview my-app <PR>    # run a PR in a container at http://127.0.0.1:8787
 ```
 
@@ -320,10 +321,26 @@ blindforge status
 ## Measuring speed (`blindforge stats`)
 
 ```
-blindforge stats <app> [--since <date>|<N>d] [--json] [--gh] [--state-dir <dir>]
+blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--json] [--gh] [--state-dir <dir>]
 ```
 
-Computes speed and quality numbers from the run files blindforge already writes to `state/` (the same ones `status` reads), so you can compare before and after a change to the factory. `--since` defaults to 7 days ago (`--since 2026-03-01` or `--since 14d`). `--json` prints everything for scripts. It works offline; `--gh` also asks `gh issue view` when each issue was closed, which catches PRs merged by hand (exception paths). `--state-dir` reads another `state/` directory.
+Computes speed and quality numbers from the run files blindforge already writes to `state/` (the same ones `status` reads), so you can compare before and after a change to the factory. `--since` defaults to 7 days ago and `--until` to now. Both take a date (`2026-03-01`, UTC midnight), a date-time (`2026-03-01T13:40` is local time, `2026-03-01T13:40Z` UTC) or `14d` (14 days ago), and filter runs by when they started. `--json` prints everything for scripts. It works offline; `--gh` also asks `gh issue view` when each issue was closed, which catches PRs merged by hand (exception paths). `--state-dir` reads another `state/` directory.
+
+```sh
+blindforge stats my-app --since 14d                              # the last two weeks
+blindforge stats my-app --since 2026-03-01T09:00 --until 2026-03-03T18:00
+blindforge stats my-app --compare 1a2b3c4                        # before / after a blindforge commit
+blindforge stats my-app --compare 2026-03-02T13:40 --since 30d   # before / after a time
+```
+
+### Before and after (`--compare`)
+
+`--compare` splits the runs in the window into before and after, and prints each number for both sides with the change and an arrow (`↓` lower, `↑` higher); `--json` prints `{ split, before, after }`, each side in the same shape as without `--compare`.
+
+- **A time** (an ISO date or date-time): a run is after when it started at or after it.
+- **A commit-ish of the blindforge repository** (a hash, a tag, `HEAD~3`): every run file records the blindforge commit it ran on (`blindforgeCommit`, the short `HEAD` of the checkout; left out when blindforge isn't a git checkout). A run is after when its commit includes the given one (`git merge-base --is-ancestor`), so a run on a branch without the change counts as before even if it ran later. Runs without the field, or on a commit this clone doesn't have, fall back to the commit's committer time. Each distinct commit is checked once.
+
+Attempts per merged issue, the share of wasted attempts by cause and the per-phase medians come first: they change soonest after a fix. Lead time and first-pass rate need merged issues, so they say `(n small)` when a side has fewer than 5. An issue whose runs fall on both sides counts toward neither side's merged-issue numbers (the header says how many); its runs still count in the run-level numbers, and a stop for a person counts on the side of the run that stopped.
 
 The window applies to merges (KPIs 1–3) and to the runs that started in it (4, 5, 7, 8) or the stops that happened in it (6). Lead time still counts from the issue's first run, even if that was before the window.
 
