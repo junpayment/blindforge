@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { allUnrelated, flakyItem, gatesFeedback, parsePlaywrightFailures, parseTestLine, stripAnsi } from "../bin/gates-flaky.mjs";
+import {
+  allUnrelated, flakyItem, gatesFeedback, gatesFeedbackFromLog, parseGatesFailures, parsePlaywrightFailures, parseTestLine,
+  parseUnitFailures, retryable, stripAnsi,
+} from "../bin/gates-flaky.mjs";
 
 const red = (s) => `\x1b[31m${s}\x1b[39m`;
 const dim = (s) => `\x1b[2m${s}\x1b[22m`;
@@ -100,4 +103,170 @@ test("gatesFeedback lists the failed tests, at most 10", () => {
 test("flakyItem names the test by file and title", () => {
   assert.deepEqual(flakyItem({ file: "e2e/a.spec.ts", line: 3, title: "adds" }),
     { id: "e2e/a.spec.ts › adds", title: "e2e/a.spec.ts › adds", file: "e2e/a.spec.ts" });
+});
+
+// Unit tests (vitest, jest)
+
+const p = (prefix, lines) => lines.map((l) => (l ? `${prefix} ${l}` : prefix)).join("\n");
+
+// A vitest run in a pnpm workspace (each line after "<package dir> test: "), with one test that timed out
+const vitestTimeout = p("apps/web test:", [
+  " RUN  v3.2.4 /app/apps/web",
+  `  ${red("❯")} test/lint.test.ts (28 tests | 1 failed) 57469ms`,
+  `    ${red("×")} lint: rules > rejects rgb() 5003ms`,
+  "",
+  red("⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯"),
+  "",
+  ` ${red("FAIL")}  test/lint.test.ts > lint: rules > rejects rgb()`,
+  red("Error: Test timed out in 5000ms."),
+  "If this is a long-running test, pass a timeout value as the last argument or configure it globally with \"testTimeout\".",
+  " ❯ test/lint.test.ts:41:3",
+  "",
+  "⎯⎯⎯⎯⎯⎯⎯[1/1]⎯",
+  "",
+  ` Test Files  ${red("1 failed")} | 34 passed (35)`,
+  `      Tests  ${red("1 failed")} | 280 passed (281)`,
+]);
+
+test("parses a vitest timeout behind the pnpm workspace prefix, with colour codes", () => {
+  assert.deepEqual(parseUnitFailures(vitestTimeout),
+    [{ dir: "apps/web", file: "test/lint.test.ts", title: "lint: rules › rejects rgb()", timeout: true }]);
+});
+
+test("vitest output without the Failed Tests header still adds up against the Tests count", () => {
+  const out = p("apps/web test:", [
+    " ❯ test/lint.test.ts (28 tests | 1 failed) 57469ms",
+    " FAIL  test/lint.test.ts > lint: rules > rejects rgb()",
+    "Error: Test timed out in 5000ms.",
+    " Test Files  1 failed | 34 passed (35)",
+    "      Tests  1 failed | 280 passed (281)",
+  ]);
+  assert.deepEqual(parseUnitFailures(out),
+    [{ dir: "apps/web", file: "test/lint.test.ts", title: "lint: rules › rejects rgb()", timeout: true }]);
+});
+
+test("vitest: an assertion failure is not a timeout; FAIL lines that share one error share its kind", () => {
+  const out = [
+    "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯",
+    " FAIL  src/a.test.ts > adds",
+    "AssertionError: expected 1 to be 2 // Object.is equality",
+    "Received value: 3",
+    "⎯⎯⎯⎯⎯⎯⎯[1/2]⎯",
+    " FAIL  src/b.test.ts > slow one",
+    " FAIL  src/b.test.ts > slow two",
+    "Error: Hook timed out in 10000ms.",
+    "⎯⎯⎯⎯⎯⎯⎯[2/2]⎯",
+    " Test Files  2 failed | 1 passed (3)",
+    "      Tests  3 failed | 9 passed (12)",
+  ].join("\n");
+  assert.deepEqual(parseUnitFailures(out).map((t) => `${t.dir} ${t.file} ${t.title} ${t.timeout}`),
+    ["null src/a.test.ts adds false", "null src/b.test.ts slow one true", "null src/b.test.ts slow two true"]);
+});
+
+test("vitest: a file that failed to load, a list that doesn't add up, or unhandled errors", () => {
+  const loadError = [
+    "⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯",
+    " FAIL  src/a.test.ts [ src/a.test.ts ]",
+    "Error: Failed to load url ./missing",
+    " Test Files  1 failed (1)",
+    "      Tests  no tests",
+  ].join("\n");
+  assert.deepEqual(parseUnitFailures(loadError), [{ dir: null, file: "src/a.test.ts", title: null, timeout: false }]);
+  assert.equal(parseUnitFailures("⎯⎯ Failed Tests 2 ⎯⎯\n FAIL  a.test.ts > x\nError: Test timed out in 5000ms.\n Test Files  1 failed (1)\n"), null);
+  assert.equal(parseUnitFailures(" FAIL  a.test.ts > x\nError: Test timed out in 5000ms.\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n"), null);
+  assert.equal(parseUnitFailures([
+    "⎯⎯ Failed Tests 1 ⎯⎯", " FAIL  a.test.ts > x", "Error: Test timed out in 5000ms.",
+    "⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯", " Test Files  1 failed (1)", "      Tests  1 failed (1)", "     Errors  1 error",
+  ].join("\n")), null);
+});
+
+test("no unit test failed: an empty list", () => {
+  assert.deepEqual(parseUnitFailures(" Test Files  3 passed (3)\n      Tests  12 passed (12)\n"), []);
+  assert.deepEqual(parseUnitFailures(oneFailure), []);
+  assert.deepEqual(parseUnitFailures(""), []);
+});
+
+const jestOut = p("packages/api test:", [
+  "FAIL src/slow.test.ts (12.3 s)",
+  "  ● orders › lists the orders",
+  "",
+  "    thrown: \"Exceeded timeout of 5000 ms for a test.",
+  "    Add a timeout value to this test to increase the timeout, if this is a long-running test.\"",
+  "",
+  "  ● Console",
+  "",
+  "    console.log",
+  "      hello",
+  "",
+  "PASS src/ok.test.ts",
+  "Summary of all failing tests",
+  "FAIL src/slow.test.ts (12.3 s)",
+  "  ● orders › lists the orders",
+  "",
+  "    thrown: \"Exceeded timeout of 5000 ms for a test.",
+  "",
+  "Test Suites: 1 failed, 1 passed, 2 total",
+  "Tests:       1 failed, 7 passed, 8 total",
+]);
+
+test("parses a jest timeout, once even though the summary repeats it", () => {
+  assert.deepEqual(parseUnitFailures(jestOut),
+    [{ dir: "packages/api", file: "src/slow.test.ts", title: "orders › lists the orders", timeout: true }]);
+  const assertion = "FAIL src/a.test.ts\n  ● adds\n\n    expect(received).toBe(expected)\n\nTests:       1 failed, 1 total\n";
+  assert.deepEqual(parseUnitFailures(assertion), [{ dir: null, file: "src/a.test.ts", title: "adds", timeout: false }]);
+  assert.equal(parseUnitFailures("FAIL src/a.test.ts\n  ● adds\n\n    boom\n\nTests:       2 failed, 2 total\n"), null);
+});
+
+test("a package name in the prefix is not a directory", () => {
+  assert.equal(parseUnitFailures(vitestTimeout.replaceAll("apps/web test:", "@acme/web test:"))[0].dir, null);
+  assert.equal(parseUnitFailures(vitestTimeout.replaceAll("apps/web test:", "web test:"))[0].dir, null);
+});
+
+test("parseGatesFailures: e2e and unit failures together; nothing to go on for lint, or an e2e list that doesn't add up", () => {
+  const both = parseGatesFailures(`${vitestTimeout}\n${oneFailure}`);
+  assert.equal(both.e2e.length, 1);
+  assert.equal(both.unit.length, 1);
+  assert.deepEqual(parseGatesFailures(oneFailure).unit, []);
+  assert.deepEqual(parseGatesFailures(vitestTimeout).e2e, []);
+  assert.equal(parseGatesFailures("✖ 1 problem (1 error, 0 warnings)\n"), null);
+  assert.equal(parseGatesFailures(`${vitestTimeout}\n  2 failed\n    [chromium] › e2e/a.spec.ts:1:1 › a ───\n`), null);
+});
+
+test("retryable: unit tests that timed out in files the attempt didn't change, alone or with unrelated e2e failures", () => {
+  assert.equal(retryable(parseGatesFailures(vitestTimeout), ["apps/web/src/screen.tsx"]), true);
+  assert.equal(retryable(parseGatesFailures(`${vitestTimeout}\n${oneFailure}`), ["apps/web/src/screen.tsx"]), true);
+  assert.equal(retryable(parseGatesFailures(jestOut), ["packages/api/src/orders.ts"]), true);
+});
+
+test("retryable: not when a unit test failed without timing out, its file or the test config changed, or a file failed", () => {
+  const timeout = parseGatesFailures(vitestTimeout);
+  // the path is resolved against the package's directory before it's compared with git's
+  assert.equal(retryable(timeout, ["apps/web/test/lint.test.ts"]), false);
+  assert.equal(retryable(timeout, ["apps/other/test/lint.test.ts"]), true);
+  assert.equal(retryable(timeout, ["apps/web/vitest.config.ts"]), false);
+  const assertion = parseGatesFailures(vitestTimeout.replace("Error: Test timed out in 5000ms.", "AssertionError: expected 1 to be 2"));
+  assert.equal(retryable(assertion, []), false);
+  assert.equal(retryable(parseGatesFailures(`${vitestTimeout}\n${oneFailure}`), ["e2e/profile.spec.ts"]), false);
+  assert.equal(retryable({ e2e: [], unit: [{ dir: null, file: "a.test.ts", title: null, timeout: true }] }, []), false);
+  assert.equal(retryable(null, []), false);
+});
+
+test("flakyItem and the feedback name a unit test by its path from the workspace root", () => {
+  const [t] = parseUnitFailures(vitestTimeout);
+  assert.deepEqual(flakyItem(t), {
+    id: "apps/web/test/lint.test.ts › lint: rules › rejects rgb()",
+    title: "apps/web/test/lint.test.ts › lint: rules › rejects rgb()",
+    file: "apps/web/test/lint.test.ts",
+  });
+  const text = gatesFeedbackFromLog(`${vitestTimeout}\n${oneFailure}`);
+  assert.match(text, /These e2e tests failed:\n- e2e\/profile\.spec\.ts:54 › saves the display name\n\nThese unit tests failed:\n- apps\/web\/test\/lint\.test\.ts › lint: rules › rejects rgb\(\) \(timed out\)$/);
+  assert.equal(gatesFeedbackFromLog("✖ 1 problem\n"), "Failed: gates (one of lint / typecheck / test / e2e)");
+});
+
+test("gatesFeedback caps e2e and unit tests at 10 in all", () => {
+  const e2e = Array.from({ length: 7 }, (_, i) => ({ file: `e2e/t${i}.spec.ts`, line: 1, title: `e ${i}` }));
+  const unit = Array.from({ length: 6 }, (_, i) => ({ dir: null, file: `t${i}.test.ts`, title: `u ${i}`, timeout: false }));
+  const text = gatesFeedback({ e2e, unit });
+  assert.equal(text.split("\n").filter((l) => /^- (e2e|t\d)/.test(l)).length, 10);
+  assert.match(text, /- t2\.test\.ts › u 2\n- …and 3 more$/);
 });

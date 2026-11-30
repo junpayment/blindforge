@@ -1,5 +1,6 @@
-// Gates that fail only on an e2e test the attempt didn't touch: read the failed Playwright tests from the gates
-// output, decide whether every one of them is outside the attempt's change, and word the feedback for the AI.
+// Gates that fail only on tests the attempt didn't touch: read the failed Playwright tests and the failed unit tests
+// (vitest, jest) from the gates output, decide whether every one of them is outside the attempt's change (and, for a
+// unit test, timed out), and word the feedback for the AI.
 // Pure functions; blindforge.mjs runs the gates again and records the flaky test.
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -52,24 +53,216 @@ export function parsePlaywrightFailures(output) {
   });
 }
 
+// Unit tests (vitest, jest). In a workspace, pnpm puts "<package dir> <script>: " before each line of a package's
+// output. A prefix counts only when it also comes before a line from the test runner, so that a line such as
+// "Received value: 3" isn't taken for one
+const PREFIX = /^(\S+ [\w:.-]+):(?: |$)(.*)$/;
+const RUNNER_LINE = /^\s*(?:RUN\s+v\d|Test Files\s|Tests:?\s|Test Suites:|FAIL\s|PASS\s|❯ |✓ |× |●|⎯)/;
+const TIMEOUT = /Test timed out in|Hook timed out in|Exceeded timeout/;
+const VITEST_SUMMARY = /^\s*Test Files\s+(\d+) failed/;
+const JEST_SUMMARY = /^\s*(?:Tests|Test Suites):\s+(\d+) failed/;
+
+// The package's directory from the prefix, when the prefix is a path ("apps/web"), not a package name ("@acme/web",
+// or a bare "web", which could be either)
+function packageDir(prefix) {
+  const name = prefix?.split(" ")[0];
+  if (!name || name.startsWith("@")) return null;
+  if (name === ".") return "";
+  return /^[\w.-]+(\/[\w.-]+)+$/.test(name) ? name : null;
+}
+
+// The output's lines grouped by package prefix ("" for lines without one), with the prefix taken off
+function byPackage(output) {
+  const lines = stripAnsi(output).split(/\r?\n/);
+  const prefixes = new Set();
+  for (const l of lines) {
+    const m = l.match(PREFIX);
+    if (m && RUNNER_LINE.test(m[2])) prefixes.add(m[1]);
+  }
+  const groups = new Map();
+  for (const l of lines) {
+    const m = l.match(PREFIX);
+    const key = m && prefixes.has(m[1]) ? m[1] : "";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(key ? m[2] : l);
+  }
+  return groups;
+}
+
+// The first line of the error printed after a failed test says whether it timed out
+const timedOut = (text) => TIMEOUT.test(text.find((l) => l.trim()) ?? "");
+
+// vitest: "⎯⎯ Failed Tests N ⎯⎯" (and "Failed Suites N") sections of " FAIL  file > describe > test" lines, each run
+// of FAIL lines followed by the error they share. [] when vitest reported no failures, null when they don't add up
+function vitestFailures(lines) {
+  if (!lines.some((l) => VITEST_SUMMARY.test(l) && !/^\s*Test Files\s+0 failed/.test(l))) return [];
+  const failures = [];
+  const sections = [];
+  let section = null;
+  let group = null;
+  let failedTests = 0;
+  const close = () => {
+    if (group) for (const f of group.fails) failures.push({ ...f, timeout: timedOut(group.text) });
+    group = null;
+  };
+  for (const l of lines) {
+    if (/^\s*⎯.*Unhandled/.test(l) || /^\s*Errors\s+\d+ errors?/.test(l)) return null;
+    const h = l.match(/^\s*⎯+\s*Failed (?:Tests|Suites) (\d+)\s*⎯+\s*$/);
+    if (h) {
+      close();
+      section = { n: Number(h[1]), count: 0 };
+      sections.push(section);
+      continue;
+    }
+    const t = l.match(/^\s*Tests\s+(\d+) failed/);
+    if (t) failedTests += Number(t[1]);
+    if (VITEST_SUMMARY.test(l) || /^\s*⎯+\[\d+\/\d+\]⎯+\s*$/.test(l)) {
+      close();
+      if (VITEST_SUMMARY.test(l)) section = null;
+      continue;
+    }
+    const f = l.match(/^\s*FAIL\s+(?:\|[^|]+\|\s+)?(\S+)(?:\s+>\s+(.+?)|\s+\[.*\])?\s*$/);
+    if (f) {
+      if (group?.text.some((x) => x.trim())) close();
+      group ??= { fails: [], text: [] };
+      group.fails.push({ file: f[1], title: f[2] ? f[2].split(/\s+>\s+/).join(" › ") : null });
+      if (section) section.count++;
+      continue;
+    }
+    if (group) group.text.push(l);
+  }
+  close();
+  if (!failures.length) return null;
+  if (sections.length) {
+    if (sections.some((s) => s.count !== s.n)) return null;
+  } else if (failures.filter((f) => f.title).length !== failedTests) return null;
+  return failures;
+}
+
+// jest: "FAIL file", then "● describe › test" and its error; "Summary of all failing tests" repeats them.
+// [] when jest reported no failures, null when they don't add up
+function jestFailures(lines) {
+  if (!lines.some((l) => JEST_SUMMARY.test(l) && !/:\s+0 failed/.test(l))) return [];
+  const failures = [];
+  let file = null;
+  let current = null;
+  let failedTests = 0;
+  const close = () => {
+    if (current) failures.push({ file: current.file, title: current.title, timeout: timedOut(current.text) });
+    current = null;
+  };
+  for (const l of lines) {
+    const t = l.match(/^\s*Tests:\s+(\d+) failed/);
+    if (t) failedTests += Number(t[1]);
+    const f = l.match(/^\s*(FAIL|PASS)\s+(\S+)/);
+    if (f || /^\s*(?:Summary of all failing tests|Test Suites:|Tests:)/.test(l)) {
+      close();
+      if (f) file = f[1] === "FAIL" ? f[2] : null;
+      continue;
+    }
+    const b = l.match(/^\s*● (.+?)\s*$/);
+    if (b) {
+      close();
+      if (b[1] === "Console" || !file) continue;
+      current = { file, title: b[1] === "Test suite failed to run" ? null : b[1], text: [] };
+      continue;
+    }
+    if (current) current.text.push(l);
+  }
+  close();
+  const seen = new Set();
+  const unique = failures.filter((x) => {
+    const key = `${x.file} ${x.title}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (!unique.length || unique.filter((x) => x.title).length !== failedTests) return null;
+  return unique;
+}
+
+// The failed unit tests in the gates output: { dir, file, title, timeout }, where dir is the package's directory when
+// the workspace prefix gives it (null otherwise) and title is null for a whole file that failed (an import error).
+// [] when no unit test failed, null when the output shows failures that can't be read
+export function parseUnitFailures(output) {
+  const all = [];
+  for (const [prefix, lines] of byPackage(output)) {
+    const vitest = vitestFailures(lines);
+    const jest = jestFailures(lines);
+    if (vitest === null || jest === null) return null;
+    const dir = packageDir(prefix);
+    for (const f of [...vitest, ...jest]) all.push({ dir, ...f });
+  }
+  return all;
+}
+
+// Every failed test in the gates output: { e2e, unit }. null when there's nothing to go on: no test failure that
+// could be read (so lint or typecheck failed), or a Playwright or unit-test summary whose list doesn't add up
+export function parseGatesFailures(output) {
+  const text = stripAnsi(output);
+  const e2e = parsePlaywrightFailures(text);
+  if (!e2e && /^\s*\d+ (?:failed|interrupted)\s*$/m.test(text)) return null;
+  const unit = parseUnitFailures(text);
+  if (!unit) return null;
+  if (!e2e?.length && !unit.length) return null;
+  return { e2e: e2e ?? [], unit };
+}
+
+// Where a unit test lives, relative to the workspace root when the package's directory is known
+export const unitPath = (t) => (t.dir ? `${t.dir}/${t.file}` : t.file);
+
 // Playwright prints the file relative to its config's directory, git relative to the repository root
 const sameFile = (changed, file) => changed === file || changed.endsWith(`/${file}`) || file.endsWith(`/${changed}`);
 
-// True when every failed test lives in a file the attempt didn't change (and it didn't change the Playwright config)
+// True when every failed e2e test lives in a file the attempt didn't change (and it didn't change the Playwright config)
 export function allUnrelated(failures, changedFiles) {
   if (!failures?.length) return false;
   if (changedFiles.some((f) => /(^|\/)playwright\.config\.[cm]?[jt]s$/.test(f))) return false;
   return failures.every((t) => !changedFiles.some((f) => sameFile(f, t.file)));
 }
 
-// The entry for the flaky ledger
-export const flakyItem = (t) => ({ id: `${t.file} › ${t.title}`, title: `${t.file} › ${t.title}`, file: t.file });
+// True when the gates are worth running once more: every failed e2e test is in a file the attempt didn't change, and
+// every failed unit test timed out in a file the attempt didn't change (with no change to the vitest / jest config)
+export function retryable(failures, changedFiles) {
+  if (!failures) return false;
+  const { e2e = [], unit = [] } = failures;
+  if (!e2e.length && !unit.length) return false;
+  if (e2e.length && !allUnrelated(e2e, changedFiles)) return false;
+  if (!unit.length) return true;
+  if (changedFiles.some((f) => /(^|\/)(vitest|vite|jest)\.(config|workspace)\.[cm]?[jt]s$/.test(f))) return false;
+  return unit.every((t) => t.timeout && t.title && !changedFiles.some((f) => sameFile(f, unitPath(t))));
+}
 
-// What the AI gets for the next attempt when the gates failed
+const isUnit = (t) => t.line === undefined;
+
+// The entry for the flaky ledger
+export function flakyItem(t) {
+  const file = isUnit(t) ? unitPath(t) : t.file;
+  return { id: `${file} › ${t.title}`, title: `${file} › ${t.title}`, file };
+}
+
+// One failed test, for the log and the feedback
+export const describeFailure = (t) => (isUnit(t)
+  ? `${unitPath(t)}${t.title ? ` › ${t.title}` : ""}${t.timeout ? " (timed out)" : ""}`
+  : `${t.file}:${t.line} › ${t.title}`);
+
+// What the AI gets for the next attempt when the gates failed: { e2e, unit } (an array counts as e2e tests), at most
+// `max` tests in all
 export function gatesFeedback(failures, max = 10) {
   const head = "Failed: gates (one of lint / typecheck / test / e2e)";
-  if (!failures?.length) return head;
-  const lines = failures.slice(0, max).map((t) => `- ${t.file}:${t.line} › ${t.title}`);
-  if (failures.length > max) lines.push(`- …and ${failures.length - max} more`);
-  return `${head}\n\nThese e2e tests failed:\n${lines.join("\n")}`;
+  const { e2e = [], unit = [] } = Array.isArray(failures) ? { e2e: failures } : (failures ?? {});
+  if (!e2e.length && !unit.length) return head;
+  const shownE2e = e2e.slice(0, max);
+  const shownUnit = unit.slice(0, max - shownE2e.length);
+  const parts = [head];
+  const list = (tests) => tests.map((t) => `- ${describeFailure(t)}`).join("\n");
+  if (shownE2e.length) parts.push(`These e2e tests failed:\n${list(shownE2e)}`);
+  if (shownUnit.length) parts.push(`These unit tests failed:\n${list(shownUnit)}`);
+  const rest = e2e.length + unit.length - shownE2e.length - shownUnit.length;
+  return parts.join("\n\n") + (rest > 0 ? `\n- …and ${rest} more` : "");
 }
+
+// The feedback from the gates log: whatever failed tests can be read from it, even when the log as a whole can't be
+// (a Playwright list that doesn't add up still leaves the unit tests, and the other way round)
+export const gatesFeedbackFromLog = (output, max = 10) =>
+  gatesFeedback({ e2e: parsePlaywrightFailures(output) ?? [], unit: parseUnitFailures(output) ?? [] }, max);

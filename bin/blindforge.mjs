@@ -39,7 +39,7 @@ import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./ju
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
-import { allUnrelated, flakyItem, gatesFeedback, parsePlaywrightFailures } from "./gates-flaky.mjs";
+import { describeFailure, flakyItem, gatesFeedbackFromLog, parseGatesFailures, retryable } from "./gates-flaky.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
 import { checkDocker, dockerFailed, keepAwake, spawnLimited, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
 
@@ -430,17 +430,19 @@ const readGatesLog = (ctx) => {
   try { return readFileSync(join(ctx.reportDir, "gates.log"), "utf8"); } catch { return ""; }
 };
 
-// The gates, run once more when they failed only on e2e tests in files this attempt didn't change: an existing test
-// that fails now and then shouldn't cost a whole attempt. One re-run per scoring; `gatesRetryUnrelated: false` turns it off
+// The gates, run once more when they failed only on e2e tests, or on unit tests that timed out, in files this attempt
+// didn't change: an existing test that fails now and then (or runs slow while other builds load the machine) shouldn't
+// cost a whole attempt. One re-run per scoring; `gatesRetryUnrelated: false` turns it off
 function runGatesRetryingUnrelated(ctx) {
   if (runGates(ctx)) return true;
   if (ctx.app.gatesRetryUnrelated === false) return false;
-  const failed = parsePlaywrightFailures(readGatesLog(ctx));
-  if (!failed) return false;
+  const failures = parseGatesFailures(readGatesLog(ctx));
+  if (!failures) return false;
   const changed = sh("git", ["-C", ctx.workspace, "diff", "--name-only", `origin/${ctx.app.baseBranch}...HEAD`]).split("\n").filter(Boolean);
-  if (!allUnrelated(failed, changed)) return false;
-  const names = failed.map((t) => `${t.file}:${t.line} › ${t.title}`).join(", ");
-  log(`gates: only e2e tests in files this attempt didn't change failed (${names}). Running the gates once more`);
+  if (!retryable(failures, changed)) return false;
+  const failed = [...failures.e2e, ...failures.unit];
+  const names = failed.map(describeFailure).join(", ");
+  log(`gates: only tests in files this attempt didn't change failed (e2e, or unit tests that timed out: ${names}). Running the gates once more`);
   copyFileSync(join(ctx.reportDir, "gates.log"), join(ctx.reportDir, "gates-first.log"));
   if (!runGates(ctx)) {
     log("gates: failed again on the re-run");
@@ -805,7 +807,7 @@ function score(ctx, opts) {
 
 function scoreNow(ctx, { skipGates = false } = {}) {
   if (!skipGates && !runGatesRetryingUnrelated(ctx)) {
-    return { gates: false, passed: false, empty: false, ids: [], failures: gatesFeedback(parsePlaywrightFailures(readGatesLog(ctx))) };
+    return { gates: false, passed: false, empty: false, ids: [], failures: gatesFeedbackFromLog(readGatesLog(ctx)) };
   }
   const { passed, empty, summary } = runHoldout(ctx, buildScope(ctx));
   writeFileSync(join(ctx.reportDir, "holdout-result.json"), JSON.stringify(summary));
