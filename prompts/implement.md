@@ -11,7 +11,7 @@ issue #{{issue}}: {{title}}
 1. Read the corresponding spec, `{{specFile}}`. The spec is the single source of truth. Write the implementation and its tests
    - If the issue is a bug fix, first write a test that reproduces the bug and confirm it fails, then fix the bug
    - {{gateNote}}
-2. Keep fixing until `pnpm lint && pnpm typecheck && pnpm test && pnpm e2e` all pass
+2. {{checkNote}}
 3. When you're done, briefly summarize what you implemented and finish
 
 ## Notes
