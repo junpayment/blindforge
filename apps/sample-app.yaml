@@ -41,7 +41,7 @@ regressAfterMerge: false
 repeatCheck: 3
 # When the gates fail only on e2e tests in files the attempt didn't change, run the gates once more (false turns it off)
 # gatesRetryUnrelated: true
-# When resume merges the base branch and it conflicts, have the AI resolve it (false: stop for a human)
+# When resume or a build merges the moved base branch and it conflicts, have the AI resolve it (false: stop for a human)
 # resolveConflicts: true
 # On resume, reuse the last score when nothing that affects it changed (false: always score again)
 # reuseScores: true

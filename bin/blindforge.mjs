@@ -35,7 +35,7 @@ import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
-import { mergeBase } from "./conflicts.mjs";
+import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { allUnrelated, flakyItem, gatesFeedback, parsePlaywrightFailures } from "./gates-flaky.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
 import { checkDocker, dockerFailed, keepAwake, spawnLimited, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
@@ -931,23 +931,36 @@ function releaseMergeLock(ctx) {
 
 // Take the merge lock. If the base branch moved since this build cloned it, merge it in, bring the holdout up to date
 // (other builds may have merged tests), and score again — unless only syncIgnorePaths changed and the tests didn't.
+// A conflict goes to the AI (resolveConflicts), as on resume. The lock is let go while it works, so other builds can
+// merge meanwhile; then it is taken again, and a base that moved once more is merged too (bin/conflicts.mjs).
 // Keeps the lock only when the build can go on to merge
 async function syncWithBase(ctx) {
   await acquireMergeLock(ctx);
   const base = ctx.app.baseBranch;
   const git = (...a) => sh("git", ["-C", ctx.workspace, ...a], { timeout: CLONE_TIMEOUT_MS });
-  git("fetch", "-q", "origin", base);
-  const head = git("rev-parse", `origin/${base}`);
-  if (head === ctx.baseSha) return { ok: true };
-
-  log(`${base} moved while this build ran (${ctx.baseSha.slice(0, 7)} → ${head.slice(0, 7)}). Merging it in`);
-  const changed = git("diff", "--name-only", "--no-renames", ctx.baseSha, head).split("\n").filter(Boolean);
-  if (spawnSync("git", ["-C", ctx.workspace, "merge", "-q", "--no-edit", `origin/${base}`]).status !== 0) {
-    spawnSync("git", ["-C", ctx.workspace, "merge", "--abort"]);
-    releaseMergeLock(ctx);
-    return { ok: false, conflict: true };
-  }
+  const from = ctx.baseSha;
+  const reportDir = ctx.reportDir;
+  const merge = await mergeMovingBase(ctx.workspace, `origin/${base}`, {
+    from,
+    fetch: () => git("fetch", "-q", "origin", base),
+    acquire: () => acquireMergeLock(ctx),
+    release: () => releaseMergeLock(ctx),
+    enabled: ctx.app.resolveConflicts !== false,
+    exceptions: ctx.app.exceptions,
+    log,
+    resolve: ({ conflicted, round }) => {
+      try {
+        resolveConflicts(ctx, conflicted, join(reportDir, `resolve-conflicts${round > 1 ? `-${round}` : ""}`));
+      } finally {
+        ctx.reportDir = reportDir;
+      }
+    },
+  });
+  if (!merge.ok) return { ok: false, conflict: true };
+  if (merge.head === from) return { ok: true };
+  const head = merge.head;
   ctx.baseSha = head;
+  const changed = git("diff", "--name-only", "--no-renames", from, head).split("\n").filter(Boolean);
   // Judge fixes are merged into the holdout's default branch as they happen, so nothing local is lost
   sh("git", ["-C", ctx.holdout, "fetch", "-q", "origin"], { timeout: CLONE_TIMEOUT_MS });
   // Compare trees, not commits: a judge fix squash-merged from this clone leaves the tests as they were scored
@@ -979,7 +992,7 @@ async function passedOn(ctx, result) {
     const url = openPr(ctx, {
       force: true,
       draft: true,
-      body: `🔀 Passed the gates and the holdout, but ${ctx.app.baseBranch} changed meanwhile (another build merged) and conflicts with this branch. Run \`blindforge resume ${ctx.app.name} ${ctx.issue}\` to have the AI resolve the conflict and continue, \`blindforge build ${ctx.app.name} ${ctx.issue}\` again to start from the new ${ctx.app.baseBranch}, or resolve the conflict by hand.\n\nCloses #${ctx.issue}`,
+      body: `🔀 Passed the gates and the holdout, but ${ctx.app.baseBranch} changed meanwhile (another build merged) and conflicts with this branch${ctx.app.resolveConflicts === false ? "" : " (the AI could not resolve it)"}. Run \`blindforge resume ${ctx.app.name} ${ctx.issue}\` to have the AI resolve the conflict and continue, \`blindforge build ${ctx.app.name} ${ctx.issue}\` again to start from the new ${ctx.app.baseBranch}, or resolve the conflict by hand.\n\nCloses #${ctx.issue}`,
     });
     log(`Conflicts with the new ${ctx.app.baseBranch}. Draft PR: ${url}`);
     return { done: true, code: 1 };
@@ -1269,11 +1282,12 @@ function updateTestsForSpecChange(ctx, diff) {
     `🤖 ${ctx.target.file} was corrected after its tests were written. The test writer updated the tests for the changed rows.\n\n\`\`\`diff\n${diff}\n\`\`\``);
 }
 
-// The base branch conflicts with the issue branch on resume: the merge is in progress in the workspace, and the AI
-// (the same agent container the attempts use) resolves it in the working tree. bin/conflicts.mjs commits and checks the result
+// The base branch conflicts with the issue branch (on resume, or in a build whose base moved): the merge is in progress
+// in the workspace, and the AI (the same agent container the attempts use) resolves it in the working tree.
+// bin/conflicts.mjs puts back its changes outside the conflicted files, commits, and checks the result
 // Conflicts in exception paths are resolved too: finish() still sees them in the diff and leaves the PR for a human
-function resolveConflicts(ctx, conflicted) {
-  ctx.reportDir = join(ctx.reportRoot, "resolve-conflicts");
+function resolveConflicts(ctx, conflicted, reportDir = join(ctx.reportRoot, "resolve-conflicts")) {
+  ctx.reportDir = reportDir;
   mkdirSync(ctx.reportDir, { recursive: true });
   const base = ctx.app.baseBranch;
   runAgent(ctx, render("resolve-conflicts.md", {

@@ -1,11 +1,14 @@
 // Merging the base branch into an issue branch, and letting the AI resolve the conflicts instead of stopping for a human.
-// Used by `resume`. Builds that run side by side often touch the same shared files (a global stylesheet, a shared e2e test);
+// Used by `resume` and by a build whose base branch moved (syncWithBase). Builds that run side by side often touch the same shared files (a global stylesheet, a shared e2e test);
 // when one merges first, the other conflicts with the new base.
 //
 // The pure parts (reading git's output, finding leftover markers, deciding) are exported for the tests.
 // mergeBase does the git work and takes the AI as a callback, so it can be tested in a temp repo with a stub.
 
 import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
 
 // Files git still lists as unmerged, from `git diff --name-only --diff-filter=U`
 export function conflictedFiles(nameOnlyOutput) {
@@ -54,7 +57,15 @@ export function judgeResolution({ merged, leftover }) {
   return { ok: true };
 }
 
-const git = (dir, args) => spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+// Paths the AI changed that it was not asked to: everything that differs from the state before the AI, except the conflicted files
+export function unrelatedChanges(changed, conflicted) {
+  const asked = new Set(conflicted);
+  return [...new Set(changed)].filter((f) => !asked.has(f)).sort();
+}
+
+const git = (dir, args, env) => spawnSync("git", ["-C", dir, ...args], {
+  encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...(env ? { env: { ...process.env, ...env } } : {}),
+});
 const out = (dir, args) => {
   const r = git(dir, args);
   if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
@@ -79,10 +90,51 @@ export function leftoverMarkers(dir, head, files) {
   return [...leftover].sort();
 }
 
+const nulList = (s) => String(s ?? "").split("\0").filter(Boolean);
+
+// The merge as git left it, before the AI: a tree of every path git merged on its own (the conflicted ones left out),
+// and the untracked files already there. Built in a copy of the index, so the merge in progress is not touched
+export function snapshotBeforeResolve(dir, conflicted) {
+  const tmp = mkdtempSync(join(tmpdir(), "blindforge-index-"));
+  try {
+    const index = join(tmp, "index");
+    copyFileSync(resolvePath(dir, out(dir, ["rev-parse", "--git-path", "index"])), index);
+    const env = { GIT_INDEX_FILE: index };
+    if (conflicted.length > 0) {
+      const r = git(dir, ["update-index", "--force-remove", "--", ...conflicted], env);
+      if (r.status !== 0) throw new Error(`git update-index failed: ${r.stderr}`);
+    }
+    const tree = git(dir, ["write-tree"], env);
+    if (tree.status !== 0) throw new Error(`git write-tree failed: ${tree.stderr}`);
+    const untracked = nulList(git(dir, ["ls-files", "-z", "--others", "--exclude-standard"]).stdout);
+    return { tree: tree.stdout.trim(), untracked };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// After the AI, with everything staged: put every path outside the conflicted files back the way git merged it.
+// A file the AI added is unstaged and deleted (an untracked file that was there before is only unstaged). Returns the paths
+export function revertUnrelated(dir, snapshot, conflicted) {
+  const changed = nulList(git(dir, ["diff", "--cached", "--name-only", "-z", "--no-renames", snapshot.tree]).stdout);
+  const unrelated = unrelatedChanges(changed, conflicted);
+  const before = new Set(snapshot.untracked);
+  for (const f of unrelated) {
+    if (git(dir, ["cat-file", "-e", `${snapshot.tree}:${f}`]).status === 0) {
+      out(dir, ["checkout", "-q", snapshot.tree, "--", f]);
+    } else {
+      out(dir, ["rm", "-q", "--cached", "--", f]);
+      if (!before.has(f)) rmSync(join(dir, f), { force: true });
+    }
+  }
+  return unrelated.filter((f) => !before.has(f));
+}
+
 // Merge `base` (a ref such as origin/main) into the checked-out branch.
 // On a conflict, call resolve({ conflicted, exceptional }) (the AI, which edits the working tree; it should not commit),
-// then commit the merge here and check it. Anything wrong: abort the merge and report why.
-// Returns { ok, conflicted?, reason? }; ok with conflicted set means the AI resolved them
+// then commit the merge here and check it. The AI may only touch the conflicted files: its changes to any other path
+// are put back the way git merged it (and logged) before the commit. Anything wrong: abort the merge and report why.
+// Returns { ok, conflicted?, reverted?, reason? }; ok with conflicted set means the AI resolved them
 export async function mergeBase(dir, base, { enabled = true, exceptions = [], resolve, log = () => {} } = {}) {
   const head = out(dir, ["rev-parse", "HEAD"]);
   if (ok(dir, ["merge", "-q", "--no-edit", base])) return { ok: true };
@@ -94,6 +146,7 @@ export async function mergeBase(dir, base, { enabled = true, exceptions = [], re
     return { ok: false, conflicted, reason: decision.reason };
   }
 
+  const snapshot = snapshotBeforeResolve(dir, conflicted);
   const exceptional = exceptionFiles(conflicted, exceptions);
   log(`Merging ${base} conflicts in ${conflicted.length} file(s): ${conflicted.join(", ")}. Asking the AI to resolve them` +
     (exceptional.length ? ` (exception paths: ${exceptional.join(", ")}; the PR will wait for a human)` : ""));
@@ -104,13 +157,23 @@ export async function mergeBase(dir, base, { enabled = true, exceptions = [], re
     throw e;
   }
 
-  // Commit what the AI left. If it committed the merge itself, commit anything it left on top
+  // Commit what the AI left, without its changes outside the conflicted files.
+  // If it committed the merge itself, the reverts and anything it left go in a commit on top
+  git(dir, ["add", "-A"]);
+  let reverted;
+  try {
+    reverted = revertUnrelated(dir, snapshot, conflicted);
+  } catch (e) {
+    abortMerge(dir, head);
+    throw e;
+  }
+  if (reverted.length > 0) {
+    log(`The AI changed files that were not in conflict; put them back as git merged them: ${reverted.join(", ")}`);
+  }
   if (merging(dir)) {
-    git(dir, ["add", "-A"]);
     const c = git(dir, ["commit", "-q", "--no-edit"]);
     if (c.status !== 0) log(`Could not commit the merge: ${(c.stderr || c.stdout).trim()}`);
-  } else if (out(dir, ["status", "--porcelain"])) {
-    git(dir, ["add", "-A"]);
+  } else if (!ok(dir, ["diff", "--cached", "--quiet"])) {
     git(dir, ["commit", "-q", "-m", "blindforge: finish resolving the merge conflicts"]);
   }
   const merged = !merging(dir) && out(dir, ["rev-parse", "HEAD"]) !== head &&
@@ -120,8 +183,49 @@ export async function mergeBase(dir, base, { enabled = true, exceptions = [], re
   if (!verdict.ok) {
     log(`The AI did not resolve the conflicts: ${verdict.reason}. Aborting the merge`);
     abortMerge(dir, head);
-    return { ok: false, conflicted, reason: verdict.reason };
+    return { ok: false, conflicted, reverted, reason: verdict.reason };
   }
   log(`The AI resolved the conflicts and the merge is committed (${out(dir, ["rev-parse", "--short", "HEAD"])}); no conflict markers left`);
-  return { ok: true, conflicted };
+  return { ok: true, conflicted, reverted };
+}
+
+// The build's side (syncWithBase): the base branch moved while the build ran, and may keep moving.
+// Called with the merge lock held. Fetch, and merge `baseRef` while it differs from what was merged last (`from` at first).
+// On a conflict the lock is let go before resolve({ conflicted, exceptional, round }) runs (the AI can take as long as
+// an attempt, and other builds' merges should not wait for it), and taken again after a resolution; then the base is
+// fetched again, since another build may have merged meanwhile. After `maxResolutions` resolutions a further conflict
+// is not resolved. Returns { ok, head, resolved, reason? }: head is the base commit merged last. On ok the lock is held;
+// otherwise it is let go and the branch is where the last good merge left it
+export async function mergeMovingBase(dir, baseRef, {
+  from, fetch = () => {}, acquire = async () => {}, release = () => {}, enabled = true, maxResolutions = 3, exceptions = [],
+  resolve, log = () => {},
+} = {}) {
+  let head = from;
+  for (let resolved = 0; ;) {
+    await fetch();
+    const next = out(dir, ["rev-parse", baseRef]);
+    if (next === head) return { ok: true, head, resolved };
+    log(`${baseRef} moved while this build ran (${String(head).slice(0, 7)} → ${next.slice(0, 7)}). Merging it in`);
+    const round = resolved + 1;
+    const merge = await mergeBase(dir, baseRef, {
+      enabled: enabled && resolved < maxResolutions,
+      exceptions,
+      log,
+      resolve: async (args) => {
+        release();
+        await resolve({ ...args, round });
+      },
+    });
+    if (!merge.ok) {
+      log(enabled && resolved >= maxResolutions
+        ? `Merging ${baseRef} conflicted again after ${resolved} resolution(s); stopping for a human`
+        : `Could not merge ${baseRef}: ${merge.reason}`);
+      release();
+      return { ok: false, head, resolved, reason: merge.reason };
+    }
+    head = next;
+    if (!merge.conflicted) return { ok: true, head, resolved };
+    resolved++;
+    await acquire();
+  }
 }
