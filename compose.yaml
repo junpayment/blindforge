@@ -135,6 +135,8 @@ services:
     network_mode: service:app
     volumes:
       - ${HOLDOUT:?}:/holdout:ro
+      # report.json, progress.jsonl, and Playwright's files of failed tests in /out/test-results (error-context.md
+      # with the page snapshot, screenshots), which the judge reads (bin/judge-evidence.mjs)
       - ${REPORT_DIR:?}:/out
       - npm-holdout:/home/pwuser/.npm
       # Streams progress (IDs and outcomes only) to /out/progress.jsonl for `blindforge status`
@@ -156,7 +158,7 @@ services:
         cp -r /holdout /tmp/h && cd /tmp/h && rm -rf node_modules
         npm ci --silent > /dev/null 2>&1 || exit 97
         progress run
-        npx playwright test --grep-invert @prod --pass-with-no-tests --reporter=json,/reporter/progress-reporter.cjs $$HOLDOUT_ARGS $${HOLDOUT_GLOBAL_TIMEOUT:+--global-timeout=$$HOLDOUT_GLOBAL_TIMEOUT} $${HOLDOUT_GREP:+--grep} $${HOLDOUT_GREP:+"$$HOLDOUT_GREP"} > /out/report.json 2> /dev/null
+        npx playwright test --grep-invert @prod --pass-with-no-tests --reporter=json,/reporter/progress-reporter.cjs --output=/out/test-results $$HOLDOUT_ARGS $${HOLDOUT_GLOBAL_TIMEOUT:+--global-timeout=$$HOLDOUT_GLOBAL_TIMEOUT} $${HOLDOUT_GREP:+--grep} $${HOLDOUT_GREP:+"$$HOLDOUT_GREP"} > /out/report.json 2> /dev/null
         exit 0
 
 volumes:

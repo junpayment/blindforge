@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  DEFAULT_JUDGE_AFTER, DEFAULT_JUDGE_MAX_CALLS, DEFAULT_JUDGE_MAX_IDS, allowJudgeCall, decideJudge, judgeCallNames, judgeSettings,
+  DEFAULT_JUDGE_AFTER, DEFAULT_JUDGE_ESCALATE_AFTER, DEFAULT_JUDGE_MAX_CALLS, DEFAULT_JUDGE_MAX_IDS, allowJudgeCall, decideJudge, escalatedIds, judgeCallNames, judgeSettings,
 } from "../bin/judge-trigger.mjs";
 
 const held = (...ids) => ({ gates: true, ids });
@@ -10,11 +10,11 @@ const flaky = (...ids) => ({ gates: true, ids, intermittent: true });
 const many = (n, prefix = "A") => Array.from({ length: n }, (_, i) => `${prefix}${i + 1}`);
 
 test("judgeSettings: defaults, and bad values fall back to them", () => {
-  assert.deepEqual(judgeSettings({}), { judgeAfter: DEFAULT_JUDGE_AFTER, judgeMaxIds: DEFAULT_JUDGE_MAX_IDS, judgeMaxCalls: DEFAULT_JUDGE_MAX_CALLS });
-  assert.deepEqual(judgeSettings(undefined), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3 });
-  assert.deepEqual(judgeSettings({ judgeAfter: 2, judgeMaxIds: 0, judgeMaxCalls: 1 }), { judgeAfter: 2, judgeMaxIds: 0, judgeMaxCalls: 1 });
-  assert.deepEqual(judgeSettings({ judgeAfter: 0, judgeMaxIds: -1, judgeMaxCalls: 0 }), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3 });
-  assert.deepEqual(judgeSettings({ judgeAfter: "2", judgeMaxIds: 1.5, judgeMaxCalls: "5" }), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3 });
+  assert.deepEqual(judgeSettings({}), { judgeAfter: DEFAULT_JUDGE_AFTER, judgeMaxIds: DEFAULT_JUDGE_MAX_IDS, judgeMaxCalls: DEFAULT_JUDGE_MAX_CALLS, judgeEscalateAfter: DEFAULT_JUDGE_ESCALATE_AFTER });
+  assert.deepEqual(judgeSettings(undefined), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3, judgeEscalateAfter: 2 });
+  assert.deepEqual(judgeSettings({ judgeAfter: 2, judgeMaxIds: 0, judgeMaxCalls: 1, judgeEscalateAfter: 0 }), { judgeAfter: 2, judgeMaxIds: 0, judgeMaxCalls: 1, judgeEscalateAfter: 0 });
+  assert.deepEqual(judgeSettings({ judgeAfter: 0, judgeMaxIds: -1, judgeMaxCalls: 0, judgeEscalateAfter: -1 }), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3, judgeEscalateAfter: 2 });
+  assert.deepEqual(judgeSettings({ judgeAfter: "2", judgeMaxIds: 1.5, judgeMaxCalls: "5", judgeEscalateAfter: "3" }), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3, judgeEscalateAfter: 2 });
 });
 
 test("judgeAfter 1: judges the holdout failures of the first failing attempt", () => {
@@ -208,4 +208,17 @@ test("decideJudge + allowJudgeCall over a run: a wrong test, then the implementa
   assert.equal(step(held("D4"), () => []), false); // judgeMaxCalls (3) used up
   assert.equal(calls.length, 3);
   assert.deepEqual(calls.map((c) => c.attempt), [1, 3, 5]);
+});
+
+test("escalatedIds: IDs already judged implementation judgeEscalateAfter times that still fail", () => {
+  const counts = { A1: 1, B2: 2, C3: 5, HARNESS: 9 };
+  assert.deepEqual(escalatedIds(["A1", "B2", "C3", "D4"], counts), [{ id: "B2", times: 2 }, { id: "C3", times: 5 }]);
+  // Only the IDs failing now: an ID that passes again isn't escalated however often it was blamed
+  assert.deepEqual(escalatedIds(["A1"], counts), []);
+  assert.deepEqual(escalatedIds(["A1", "B2"], counts, { judgeEscalateAfter: 1 }), [{ id: "A1", times: 1 }, { id: "B2", times: 2 }]);
+  assert.deepEqual(escalatedIds(["C3"], counts, { judgeEscalateAfter: 3 }), [{ id: "C3", times: 5 }]);
+  // 0 turns it off; HARNESS is never escalated; duplicates once
+  assert.deepEqual(escalatedIds(["C3"], counts, { judgeEscalateAfter: 0 }), []);
+  assert.deepEqual(escalatedIds(["HARNESS", "C3", "C3"], counts), [{ id: "C3", times: 5 }]);
+  assert.deepEqual(escalatedIds(["C3"]), []);
 });

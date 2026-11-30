@@ -117,3 +117,35 @@ export function priorHintsNote(ledger, ids, { max = 3 } = {}) {
     "If you judge one of them `implementation` again, your hint must be **more specific** than the earlier ones: narrower steps, the exact observed numbers of this failure, a narrower place to look. Say in one sentence what the earlier attempts apparently didn't address (e.g. \"the previous fix changed the button's style, but the page still jumps when the field gets focus\").",
   ].join("\n");
 }
+
+// How many times each ID was judged "implementation", from the ledger (every such verdict whose hint survived
+// scrubbing is one entry, in this run or an earlier run of the issue that `resume` carried over): { <id>: n }
+export function implementationCounts(ledger) {
+  return Object.fromEntries(Object.entries(ledger?.ids ?? {}).map(([id, entries]) => [id, entries.length]));
+}
+
+// The {{escalation}} block of judge.md, for the IDs escalatedIds (bin/judge-trigger.mjs) returned: [{ id, times }]
+export function escalationNote(escalated) {
+  if (escalated.length === 0) return "";
+  return [
+    "## Escalation: suspect the test procedure first",
+    "",
+    "These IDs were already judged `implementation`, the implementer got a hint each time and could not fix them, and they still fail:",
+    "",
+    ...escalated.map((e) => `- **${e.id}**: judged \`implementation\` ${e.times} time${e.times === 1 ? "" : "s"} already`),
+    "",
+    "More detailed hints have not helped. Before you blame the implementation again, seriously consider that the **test's procedure** is what's wrong:",
+    "",
+    "1. Re-derive the test's procedure step by step against the spec text. For every action and every assertion, write down what the spec says the user does, what the test actually does, and where the page and the target element are at that moment (inside or outside the viewport, visible or hidden).",
+    "2. Check it for these common UI-test faults:",
+    "   - **Acting on an element that is outside the viewport or hidden.** Playwright scrolls an element into view before acting on it (click, fill, check, hover, …), so a position or scroll value measured across such an action includes that auto-scroll. A failure like \"the page jumps by about N px\" is often this, not the app.",
+    "   - **Scroll steps that only handle one direction**, e.g. scrolling back only when the target is below a sticky bar, never when it is above the viewport.",
+    "   - **Measuring before layout or scrolling has settled** (smooth scrolling, transitions, fonts, images, content that loads or re-renders later).",
+    "   - **Frozen or fake clocks** that stop the timers, debounces or animations the behaviour depends on.",
+    "   - **Viewport or size assumptions**: the test's viewport, device or content length is not what its steps assume.",
+    "   - **Reading the spec's steps more strictly or more loosely than written**, or adding steps the spec doesn't state.",
+    "   - **Relying on incidental DOM structure or exact text nodes** that the spec doesn't define.",
+    "   - **Asserting an intermediate state** instead of the state the spec describes.",
+    "3. Then decide. If the procedure is at fault, the verdict is `test`, with `toWriter` as usual. If you still judge `implementation`, add `\"whyTestIsRight\"` to that ID in verdict.json: one sentence on why the test's procedure is correct (e.g. \"the field is inside the viewport before the tap, so none of the test's own actions scroll the page\").",
+  ].join("\n");
+}

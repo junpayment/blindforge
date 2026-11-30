@@ -36,8 +36,11 @@ import { baseRunReview } from "./holdout-review.mjs";
 import { diffFiles, mergeResults, planUnimplementedCheck, unimplementedCheckArgs } from "./unimplemented-check.mjs";
 import { checkNote } from "./agent-check.mjs";
 import { decideExtension, extraAttemptsSetting } from "./extend-attempts.mjs";
-import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
-import { emptyLedger, latestHints, parseHintLedger, priorHintsNote, recordHints, renderHints, serializeHintLedger, stillFailing } from "./judge-hints.mjs";
+import { allowJudgeCall, decideJudge, escalatedIds, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
+import {
+  emptyLedger, escalationNote, implementationCounts, latestHints, parseHintLedger, priorHintsNote, recordHints, renderHints, serializeHintLedger, stillFailing,
+} from "./judge-hints.mjs";
+import { OUTPUT_PREFIX, attachmentsNote, failureAttachments } from "./judge-evidence.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
@@ -1236,7 +1239,9 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
       const judgeFrom = decision.gatesBroke
         ? { reportDir: history[decision.from].reportDir, gatesLog: join(ctx.reportDir, "gates.log") }
         : { reportDir: ctx.reportDir };
-      const outcome = adjudicate(ctx, decision.ids, history, { ...judgeFrom, why: decision.why, n: judgeCalls.length });
+      const outcome = adjudicate(ctx, decision.ids, history, {
+        ...judgeFrom, why: decision.why, n: judgeCalls.length, judgeEscalateAfter: settings.judgeEscalateAfter,
+      });
       call.implementation = outcome.implementation ?? [];
       if (outcome.stop) return outcome.code;
       if (outcome.rescore) {
@@ -1356,14 +1361,21 @@ function mergeHoldoutBranch(ctx, wctx, title, body) {
 // It decides test / implementation / spec / unsure per ID. blindforge passes on only spec-grounded messages:
 // test findings to the test writer, implementation findings to the implementer, spec problems to a human (spec PR).
 // n: the judge call's number in this run. Each call works in its own fresh dir (judgeCallNames)
-function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, why = "failed", n = 1 } = {}) {
+function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, why = "failed", n = 1, judgeEscalateAfter } = {}) {
   const dir = join(ctx.reportRoot, judgeCallNames(ctx.issue, n).dir);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   copyFileSync(join(reportDir, "report.json"), join(dir, "report.json"));
   // When the gates broke after these tests failed, show the judge the latest gates log too
   if (gatesLog && existsSync(gatesLog)) copyFileSync(gatesLog, join(dir, "gates.log"));
-  const priorHints = priorHintsNote(ctx.hintLedger ?? emptyLedger(), ids);
+  const ledger = ctx.hintLedger ?? emptyLedger();
+  const priorHints = priorHintsNote(ledger, ids);
+  // IDs it kept blaming on the implementation that still fail: make it re-examine the test's procedure first
+  const escalated = escalatedIds(ids, implementationCounts(ledger), { judgeEscalateAfter });
+  if (escalated.length) {
+    log(`judge: ${escalated.map((e) => `${e.id} (${e.times}×)`).join(", ")} already judged as implementation and still failing. Asking it to re-examine the test's procedure first`);
+  }
+  const attachments = copyFailureAttachments(reportDir, dir, ids);
   writeFileSync(join(dir, "history.md"), history
     .map((h) => `- attempt ${h.attempt}: ${h.gates ? `failed ${h.ids.join(", ") || "(none)"}` : "gates failed"}`).join("\n"));
   log(`judge: ${ids.join(", ")} ${why}. Asking the judge whether the test, the implementation or the spec is wrong`);
@@ -1371,7 +1383,9 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
   const gatesNote = gatesLog
     ? "These tests failed, and the implementation attempts after that failed the gates (lint / typecheck / unit / e2e) instead. `/out/gates.log` is the latest gates output. The implementer may have bent the code toward a wrong test or spec and broken an existing check, so weigh the spec against the existing specs and checks."
     : "";
-  runAgent(jctx, render("judge.md", { specFile: ctx.target.file, ids: ids.map((id) => `- ${id}`).join("\n"), gatesNote, priorHints }), "judge", "judge");
+  runAgent(jctx, render("judge.md", { specFile: ctx.target.file, ids: ids.map((id) => `- ${id}`).join("\n"), gatesNote, priorHints,
+    escalation: escalationNote(escalated), attachments: attachmentsNote(attachments),
+  }), "judge", "judge");
 
   let verdict;
   try {
@@ -1384,6 +1398,13 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
   const tests = pick("test"), impls = pick("implementation"), specs = pick("spec"), unsure = pick("unsure");
   const names = (xs) => xs.map((x) => x.id).join(", ") || "-";
   log(`judge: test ${names(tests)} / implementation ${names(impls)} / spec ${names(specs)} / unsure ${names(unsure)}`);
+  // An escalated ID judged implementation again: say why the test's procedure is right (or that it didn't say)
+  for (const e of escalated) {
+    const x = impls.find((i) => i.id === e.id);
+    if (!x) continue;
+    const why = typeof x.whyTestIsRight === "string" ? x.whyTestIsRight.trim() : "";
+    log(`judge: ${e.id} implementation again (${e.times + 1}×). ${why ? `Why the test is right: ${why}` : "It didn't say why the test's procedure is right"}`);
+  }
 
   // Test findings are spec-grounded on their own, so apply them even when the run stops for a spec problem
   if (specs.length > 0) {
@@ -1421,6 +1442,26 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
 }
 
 // Test findings go to the test writer, who still can't see the implementation. It fixes the tests against the spec
+// Copy Playwright's error context and screenshots of these IDs' failures (bin/judge-evidence.mjs) from the attempt's
+// report dir into the judge's, at the same /out path. Returns the ones copied
+function copyFailureAttachments(reportDir, dir, ids) {
+  let report;
+  try { report = JSON.parse(readFileSync(join(reportDir, "report.json"), "utf8")); } catch { return []; }
+  const rel = OUTPUT_PREFIX.replace(/^\/out\//, "");
+  const copied = [];
+  for (const a of failureAttachments(report, ids)) {
+    const from = join(reportDir, rel, a.path);
+    try {
+      if (!existsSync(from) || statSync(from).size > 5 * 1024 * 1024) continue;
+      const to = join(dir, rel, a.path);
+      mkdirSync(dirname(to), { recursive: true });
+      copyFileSync(from, to);
+      copied.push(a);
+    } catch { /* not there: the judge goes without it */ }
+  }
+  return copied;
+}
+
 function fixTestsFromJudge(ctx, items, dir, n = 1) {
   const { branch } = judgeCallNames(ctx.issue, n);
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch]);

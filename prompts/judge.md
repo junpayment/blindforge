@@ -18,6 +18,10 @@ You are the only role that sees both sides. The implementing AI never sees the t
 
 {{priorHints}}
 
+{{escalation}}
+
+{{attachments}}
+
 ## How to decide
 
 The **spec is the contract**. Judge the test and the implementation against it, never against each other. The implementation's current behavior is not evidence of what the spec means.
@@ -56,11 +60,13 @@ Write `/out/verdict.json`:
 {
   "ids": [
     { "id": "C12", "verdict": "test", "toWriter": "Spec 012 C12: after moving A down, items come back in the order B, A, C with position ascending, so the positions in that order are 1, 2, 3. The test expects [2, 1, 3]." },
-    { "id": "B7", "verdict": "implementation", "toImplementer": "Steps: on the edit screen, scroll until the Save button is visible above the sticky footer, then tap the notes field. Observed: the page jumps by about 1,200 px, so the field and the Save button leave the screen. Required (spec 015 B7): \"Focusing a field that is already visible doesn't scroll the page (±2 px)\". Where to look: focus handlers that scroll on focus, scrollIntoView calls on elements already in view, scroll restoration on re-render." },
+    { "id": "B7", "verdict": "implementation", "toImplementer": "Steps: on the edit screen, scroll until the Save button is visible above the sticky footer, then tap the notes field. Observed: the page jumps by about 1,200 px, so the field and the Save button leave the screen. Required (spec 015 B7): \"Focusing a field that is already visible doesn't scroll the page (±2 px)\". Where to look: focus handlers that scroll on focus, scrollIntoView calls on elements already in view, scroll restoration on re-render.", "whyTestIsRight": "Before the tap the notes field is inside the viewport, above the sticky footer, so none of the test's own actions scroll the page." },
     { "id": "D4", "verdict": "spec", "specProblem": "D4 says out-of-stock products disappear from the list, but in the sample data of spec 009 no product is out of stock in every warehouse, so nothing can disappear. Spec 009 also says the list shows every product." },
     { "id": "E2", "verdict": "unsure", "question": "…" }
   ]
 }
 ```
+
+`whyTestIsRight` is required only for the IDs listed under "Escalation" that you judge `implementation` again.
 
 Don't change any file other than `/out/verdict.json` and `/out/spec.md`. When you're done, summarize your verdicts in one line per ID.
