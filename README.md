@@ -199,6 +199,8 @@ It's the only role that sees both the implementation and the tests, and it decid
 
 If a test fix breaks tests that passed before it, those go straight back to the test writer with their errors, since the implementer could never fix them.
 
+Before blindforge merges its own PR into the holdout repo (new tests, a test fix, a spec update), it merges the holdout's base branch into the PR branch; if someone changed the same tests meanwhile, the AI resolves the conflict in the test writer's container (keeping both sides, and where both changed the same row, the side that matches the current spec, else the PR's newer fix), lint runs again, and the PR is merged — or, if it can't be resolved, the run stops with an error naming the conflicted files.
+
 The writer still never sees the implementation, and the implementer still never sees the tests.
 
 ### What a build runs

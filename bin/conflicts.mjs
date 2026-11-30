@@ -135,30 +135,54 @@ export function revertUnrelated(dir, snapshot, conflicted) {
 // then commit the merge here and check it. The AI may only touch the conflicted files: its changes to any other path
 // are put back the way git merged it (and logged) before the commit. Anything wrong: abort the merge and report why.
 // Returns { ok, conflicted?, reverted?, reason? }; ok with conflicted set means the AI resolved them
-export async function mergeBase(dir, base, { enabled = true, exceptions = [], resolve, log = () => {} } = {}) {
+export async function mergeBase(dir, base, opts = {}) {
+  const started = startMerge(dir, base, opts);
+  if (started.done) return started.done;
+  try {
+    await opts.resolve({ conflicted: started.conflicted, exceptional: started.exceptional });
+  } catch (e) {
+    abortMerge(dir, started.head);
+    throw e;
+  }
+  return finishMerge(dir, base, started, opts);
+}
+
+// The same as mergeBase, for a resolve that runs synchronously (the holdout repo's own PRs, see holdout-merge.mjs)
+export function mergeBaseSync(dir, base, opts = {}) {
+  const started = startMerge(dir, base, opts);
+  if (started.done) return started.done;
+  try {
+    opts.resolve({ conflicted: started.conflicted, exceptional: started.exceptional });
+  } catch (e) {
+    abortMerge(dir, started.head);
+    throw e;
+  }
+  return finishMerge(dir, base, started, opts);
+}
+
+// Start the merge. { done } when there is nothing for the AI to do (a clean merge, or a conflict it should not resolve);
+// otherwise the merge is left in progress for it
+function startMerge(dir, base, { enabled = true, exceptions = [], log = () => {} }) {
   const head = out(dir, ["rev-parse", "HEAD"]);
-  if (ok(dir, ["merge", "-q", "--no-edit", base])) return { ok: true };
+  if (ok(dir, ["merge", "-q", "--no-edit", base])) return { done: { ok: true } };
 
   const conflicted = conflictedFiles(git(dir, ["diff", "--name-only", "--diff-filter=U"]).stdout);
   const decision = shouldResolve({ enabled, conflicted });
   if (!decision.resolve) {
     abortMerge(dir, head);
-    return { ok: false, conflicted, reason: decision.reason };
+    return { done: { ok: false, conflicted, reason: decision.reason } };
   }
 
   const snapshot = snapshotBeforeResolve(dir, conflicted);
   const exceptional = exceptionFiles(conflicted, exceptions);
   log(`Merging ${base} conflicts in ${conflicted.length} file(s): ${conflicted.join(", ")}. Asking the AI to resolve them` +
     (exceptional.length ? ` (exception paths: ${exceptional.join(", ")}; the PR will wait for a human)` : ""));
-  try {
-    await resolve({ conflicted, exceptional });
-  } catch (e) {
-    abortMerge(dir, head);
-    throw e;
-  }
+  return { head, conflicted, snapshot, exceptional };
+}
 
-  // Commit what the AI left, without its changes outside the conflicted files.
-  // If it committed the merge itself, the reverts and anything it left go in a commit on top
+// After the AI: commit what it left, without its changes outside the conflicted files, and check the result.
+// If it committed the merge itself, the reverts and anything it left go in a commit on top
+function finishMerge(dir, base, { head, conflicted, snapshot }, { log = () => {} }) {
   git(dir, ["add", "-A"]);
   let reverted;
   try {

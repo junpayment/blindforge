@@ -11,6 +11,7 @@ Resolve the conflicts in those files so that **both sides' intent is kept**:
 - Remove every conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`, `|||||||`).
 - Change nothing beyond what resolving the conflicts needs. No refactoring, no unrelated fixes.
 
+{{note}}
 To see what each side changed in a file: `git diff HEAD...MERGE_HEAD -- <file>` (the base branch) and `git diff MERGE_HEAD...HEAD -- <file>` (the issue branch).
 
 When you are done, `git add` the resolved files. **Do not commit, and do not run `git merge --abort`**: blindforge commits the merge and checks it.
