@@ -34,6 +34,9 @@ const idList = (s) => s.split(",").map((x) => x.trim()).filter((x) => x && x !==
 export function classify(message) {
   const m = firstLine(message);
   let x;
+  // Waiting for a machine-wide build slot (bin/slots.mjs), before the run starts its first stage
+  if (/^waiting for a free build slot/.test(m)) return { slot: "waiting" };
+  if (/^got build slot /.test(m)) return { slot: "got" };
   if (/^issue #\d+: resuming/.test(m)) return { stage: "attempt" };
   if (/^issue #\d+:/.test(m)) return { stage: "spec" };
   if (/^specs\/\S+: (writing tests|found tests|tests for all .* already exist)/.test(m)) return { stage: "holdout" };
@@ -86,12 +89,14 @@ function failure(why) {
 //   segments: [{ stage, start, end }]   (end is null while it's still going)
 //   passes:   [{ attempt, rescore, start, end, subs: { ai, gates, holdout: { start, end } }, result, ids, gatesFailed }]
 //   judges:   [{ start, verdict, testsFixed }]
+//   slotWait: { start, end } when the run waited for a build slot (the first stage starts after it), else null
 export function timeline(run, now = Date.now()) {
   const allowed = STAGES_BY_COMMAND[run.command] ?? STAGES;
   const segments = [];
   const passes = [];
   const judges = [];
   let end = null;
+  let slotWait = null; // { start, end } while/after waiting for a build slot
   let seg = { stage: allowed[0], start: at(run.startedAt), end: null };
   segments.push(seg);
   let pass = null;
@@ -127,6 +132,12 @@ export function timeline(run, now = Date.now()) {
     const t = at(e.at);
     const x = classify(e.msg);
     if (x.end) end = x.end;
+    // The wait for a build slot belongs to no stage: the first stage starts once the slot is held
+    if (x.slot === "waiting" && !slotWait) slotWait = { start: t, end: null };
+    if (x.slot === "got" && slotWait && slotWait.end === null) {
+      slotWait.end = t;
+      if (segments.length === 1) seg.start = t;
+    }
     if (x.stage) enter(x.stage, t, { rescore: !!x.rescore });
     if (seg.stage === "attempt") {
       if (x.start || (!pass && x.sub)) {
@@ -165,8 +176,9 @@ export function timeline(run, now = Date.now()) {
   if (finished !== null) {
     closePass(finished);
     if (seg.end === null) seg.end = finished;
+    if (slotWait && slotWait.end === null) slotWait.end = finished;
   }
-  return { segments, passes, judges, end, now };
+  return { segments, passes, judges, end, now, slotWait };
 }
 
 const segMs = (s, now) => Math.max(0, (s.end ?? now) - s.start);
@@ -180,6 +192,12 @@ export function pipeline(run, { now = Date.now(), regressAfterMerge = false, tl 
   const failed = run.result === "failed" || run.result === "error" || tl.end === "failed";
   const stopped = !run.running && !run.result ? true : run.result === "interrupted";
   const out = [];
+  // Waiting for a build slot: its own item in front, current while it waits (nothing else has started then)
+  if (tl.slotWait) {
+    const waiting = tl.slotWait.end === null && run.running;
+    out.push({ stage: "slot", label: waiting ? "waiting for slot" : "slot", status: waiting ? "current" : "done", ms: segMs(tl.slotWait, now) });
+    if (waiting) return out;
+  }
   for (const stage of allowed) {
     if (OPTIONAL.has(stage) && !seen.has(stage) && !(stage === "regress" && regressAfterMerge && run.running)) continue;
     const segs = tl.segments.filter((s) => s.stage === stage);
@@ -324,7 +342,7 @@ export function estimate(run, allRuns, { now = Date.now(), minHistory = MIN_HIST
   const tl = timeline(run, now);
   const strip = items ?? pipeline(run, { now, tl, regressAfterMerge });
   const cur = strip.find((x) => x.status === "current");
-  if (!cur) return null;
+  if (!cur || cur.stage === "slot") return null; // how long a slot wait lasts depends on other runs
   let stageMs = 0;
   let step = cur.label, usualMs = med[cur.stage], elapsedMs = cur.ms;
   if (cur.stage === "attempt") {

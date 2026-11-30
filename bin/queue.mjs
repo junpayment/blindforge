@@ -4,7 +4,9 @@
 //
 // - Each issue runs as its own `blindforge build <app> <issue>` child process (detached from the terminal,
 //   output in reports/<app>/queue-<runId>/<issue>.log). Merges still go one at a time through the per-app merge lock.
-// - N is capped by Docker's memory: floor(docker MemTotal GB / memoryPerBuildGB) (app config, default 4).
+// - N is capped by Docker's memory: floor(docker MemTotal GB / memoryPerBuildGB) (app config, default 4), and by
+//   maxParallelBuilds. The queue holds no build slot itself (bin/slots.mjs); each child build takes one, so builds
+//   started outside the queue count against the same limit.
 // - Dependencies come from the issue body (lines starting with "依存", "Depends on" or "Blocked by" — every #N on
 //   such a line) and from GitHub's "blocked by" relationships. An open dependency outside the queue is polled until
 //   it closes. A dependency inside the queue makes the issue wait for it.
@@ -20,11 +22,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { spawnLimited } from "./stall.mjs";
+import { DEFAULT_MEMORY_PER_BUILD_GB, dockerMemTotal, memoryPerBuildGB } from "./slots.mjs";
 import { regressMode, runFullRegressIfDue } from "./regress-scope.mjs";
 
-const DEFAULT_MEMORY_PER_BUILD_GB = 4;
-const DOCKER_INFO_TIMEOUT_MS = 20_000;
 const GH_TIMEOUT_MS = 60_000;
 const POLL_DEPS_MS = 3 * 60_000; // how often an open dependency outside the queue is checked again
 const TICK_MS = 5_000;
@@ -147,17 +147,6 @@ export function classify(code, childState) {
 
 // ---- Side effects ----
 
-function dockerMemTotal() {
-  const res = spawnLimited("docker", ["info", "--format", "{{.MemTotal}}"], { encoding: "utf8", timeout: DOCKER_INFO_TIMEOUT_MS });
-  if (res.error?.code === "ETIMEDOUT") throw new Error(`docker info did not answer within ${DOCKER_INFO_TIMEOUT_MS / 1000}s. Is Docker running?`);
-  if (res.error) throw new Error(`could not run docker: ${res.error.message}`);
-  const bytes = Number(String(res.stdout).trim());
-  if (res.status !== 0 || !Number.isFinite(bytes) || bytes <= 0) {
-    throw new Error(`docker info failed: ${(res.stderr || res.stdout || "").trim() || `exit ${res.status}`}. Is Docker running?`);
-  }
-  return bytes;
-}
-
 function gh(args) {
   const res = spawnSync("gh", args, { encoding: "utf8", timeout: GH_TIMEOUT_MS });
   if (res.status !== 0 || res.error) throw new Error((res.stderr || res.error?.message || `gh exited ${res.status}`).trim());
@@ -231,8 +220,7 @@ export async function queueMain(root, argv, { loadApp }) {
     return 2;
   }
   const app = loadApp(opts.app);
-  const perBuildGB = Number(app.memoryPerBuildGB ?? DEFAULT_MEMORY_PER_BUILD_GB);
-  if (!(perBuildGB > 0)) throw new Error(`memoryPerBuildGB must be a positive number (got ${app.memoryPerBuildGB})`);
+  const perBuildGB = memoryPerBuildGB(app);
 
   const stateDir = join(root, "state");
   const startedAt = new Date().toISOString();
@@ -252,6 +240,12 @@ export async function queueMain(root, argv, { loadApp }) {
     throw new Error(`Docker has ${cap.memGB.toFixed(1)} GB of memory, less than one build needs (memoryPerBuildGB: ${perBuildGB}). Give Docker more memory or lower memoryPerBuildGB`);
   }
   if (cap.cappedByMemory) say(`--parallel ${opts.parallel} capped to ${cap.effective} (Docker ${cap.memGB.toFixed(1)} GB / ${perBuildGB} GB per build)`);
+  // maxParallelBuilds caps it too. Each build still takes a machine-wide build slot (bin/slots.mjs), so builds started
+  // outside this queue count as well: a build launched here waits for a slot when they hold them all
+  if (app.maxParallelBuilds > 0 && cap.effective > app.maxParallelBuilds) {
+    say(`--parallel ${cap.effective} capped to ${app.maxParallelBuilds} (maxParallelBuilds)`);
+    cap = { ...cap, effective: app.maxParallelBuilds };
+  }
 
   // Dependencies
   const deps = {};
