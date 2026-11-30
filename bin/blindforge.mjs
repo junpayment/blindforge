@@ -46,6 +46,7 @@ import {
   affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, referencedNote, regressWorkersArg, scopeLabel,
   scoreReferenced,
 } from "./regress-scope.mjs";
+import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
 import {
   acquireSlot, acquireSlotSync, describeHolders, HEAVY_PREFIX, heavyCount, heavyDisabled, SLOT_COMMANDS, slotCount, slotsDisabled,
 } from "./slots.mjs";
@@ -542,7 +543,8 @@ function runHoldoutNow(ctx, { grep, args, label } = {}) {
     // Don't hand an empty report to the AI as a test failure (HARNESS); treat it as a run that couldn't happen
     if (existsSync(report) && statSync(report).size > 0) {
       const summary = JSON.parse(sh("node", [join(ctx.holdout, "scripts", "summarize.mjs"), report]));
-      noteFlaky(ctx, reportTests(report).filter((t) => t.status === "flaky"), "passed only on retry");
+      // ctx.notFlaky: IDs whose results don't count (regress: tests of unmerged issues)
+      noteFlaky(ctx, reportTests(report).filter((t) => t.status === "flaky" && !ctx.notFlaky?.has(t.id)), "passed only on retry");
       // Zero scenarios is not a "failure" (the AI can't fix it), but it's no evidence of passing either.
       // Stop the loop, but don't auto-merge; send it to a human instead (holdoutEmpty in finish)
       return { passed: summary.every((x) => x.status === "passed"), empty: summary.length === 0, summary };
@@ -799,7 +801,9 @@ function lintHoldout(ctx) {
 // Failures go into one issue on the app repo, listing only IDs and spec numbers (no test content).
 // With affected ({ file, ids } of the merged spec; regressAfterMerge: "affected"), it runs only that spec's tests,
 // tests of other specs the spec mentions, and @golden (see regress-scope.mjs)
-async function regress(appName, { affected } = {}) {
+// merged: the issue whose merge started this run (regressAfterMerge). GitHub may not have closed it yet, so its tests
+// count even if it still shows as open
+async function regress(appName, { affected, merged } = {}) {
   const app = loadApp(appName);
   // Builds running side by side can each start a regression run after their merge, so every run gets its own names
   const id = `regress-${process.pid}`;
@@ -823,12 +827,20 @@ async function regress(appName, { affected } = {}) {
       label: `affected: ${scopeLabel({ file: affected.file, ownIds, referencedIds })}`,
     };
   }
+  // Tests of specs whose issue is still open (a build in progress merged them into the holdout; the implementation
+  // isn't on the base branch yet) run, but are left out of the verdict, the issue and the flaky ledger
+  const unmerged = skipUnmerged(app) ? openSpecIds(app, ctx.workspace, merged) : new Map();
+  ctx.notFlaky = new Set(unmerged.keys());
   const workers = regressWorkersArg(app);
   const runName = affected ? "`blindforge regress`, affected tests only" : "`blindforge regress`, all tests";
   log(`regress: ${affected ? scope.label : "every hidden test"} against ${app.repo}@${sha}${workers ? ` (${workers})` : ""}`);
   try {
-    const { summary } = runHoldout(ctx, { ...scope, ...(workers ? { args: workers } : {}) });
+    const { summary: all } = runHoldout(ctx, { ...scope, ...(workers ? { args: workers } : {}) });
     if (!affected) noteFullRegress(app.name);
+    const split = splitUnmerged(all, unmerged);
+    const summary = split.counted;
+    const skippedNote = unmergedNote(split);
+    if (skippedNote) log(`regress: ${skippedNote}`);
     const failing = summary.filter((x) => x.status !== "passed").map((x) => x.id);
     const tests = reportTests(join(ctx.reportDir, "report.json"));
     const specOf = (id) => tests.find((t) => t.id === id)?.file?.match(/(\d{3})-/)?.[1];
@@ -846,6 +858,7 @@ async function regress(appName, { affected } = {}) {
       FACTORY_MARK,
       `❌ ${failing.length} of ${summary.length} acceptance tests fail on \`${sha}\` (${runName}).`,
       ...(affected ? ["", `Scope: ${scope.label}. Tests outside this scope were not run.`] : []),
+      ...(skippedNote ? ["", `${skippedNote[0].toUpperCase()}${skippedNote.slice(1)} (their implementation isn't on \`${app.baseBranch}\` yet).`] : []),
       "",
       ...failing.map((id) => `- ${id}${specOf(id) ? ` (spec ${specOf(id)})` : ""}`),
       "",
@@ -858,6 +871,19 @@ async function regress(appName, { affected } = {}) {
   } finally {
     rmSync(ctx.workspace, { recursive: true, force: true });
     rmSync(ctx.holdout, { recursive: true, force: true });
+  }
+}
+
+// Holdout IDs of the specs on the base branch whose issue (`issue: #<n>`) is still open: Map<id, issue>.
+// One gh call per regress. If gh fails, nothing is skipped (every failure counts, as before)
+function openSpecIds(app, workspace, merged) {
+  const specs = appSpecs(workspace);
+  try {
+    const open = JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--limit", "1000", "--json", "number"]));
+    return unmergedIds({ specs, openIssues: open.map((i) => i.number).filter((n) => String(n) !== String(merged)) });
+  } catch (e) {
+    log(`regress: could not list open issues, so no test is skipped as unmerged: ${e.message.split("\n")[0]}`);
+    return new Map();
   }
 }
 
@@ -1485,7 +1511,7 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = 
     // A build scores only this spec's tests and @golden. Check that the merge didn't break any other spec's tests
     // ("affected": only the tests this spec touches, with every fullRegressEvery-th merge running everything)
     log(`regressAfterMerge: running ${regressPlan === "full" ? "every hidden test" : "the affected tests"} against the merged base branch`);
-    await regress(ctx.app.name, regressPlan === "affected" ? { affected: { file: ctx.target.file, ids: ctx.target.ids } } : {});
+    await regress(ctx.app.name, { merged: ctx.issue, ...(regressPlan === "affected" ? { affected: { file: ctx.target.file, ids: ctx.target.ids } } : {}) });
   }
   return code;
 }
