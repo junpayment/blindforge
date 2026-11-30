@@ -247,8 +247,9 @@ export const describeFailure = (t) => (isUnit(t)
   : `${t.file}:${t.line} › ${t.title}`);
 
 // What the AI gets for the next attempt when the gates failed: { e2e, unit } (an array counts as e2e tests), at most
-// `max` tests in all
-export function gatesFeedback(failures, max = 10) {
+// `max` tests in all. confirmedReal (keys as testKey gives them) marks the tests that already failed again on a re-run:
+// they get a sentence of their own, since the AI would otherwise take a failure in a file it didn't touch for flaky
+export function gatesFeedback(failures, max = 10, { confirmedReal } = {}) {
   const head = "Failed: gates (one of lint / typecheck / test / e2e)";
   const { e2e = [], unit = [] } = Array.isArray(failures) ? { e2e: failures } : (failures ?? {});
   if (!e2e.length && !unit.length) return head;
@@ -259,10 +260,58 @@ export function gatesFeedback(failures, max = 10) {
   if (shownE2e.length) parts.push(`These e2e tests failed:\n${list(shownE2e)}`);
   if (shownUnit.length) parts.push(`These unit tests failed:\n${list(shownUnit)}`);
   const rest = e2e.length + unit.length - shownE2e.length - shownUnit.length;
-  return parts.join("\n\n") + (rest > 0 ? `\n- …and ${rest} more` : "");
+  const text = parts.join("\n\n") + (rest > 0 ? `\n- …and ${rest} more` : "");
+  const real = confirmedReal?.size ? [...e2e, ...unit].filter((t) => t.title && confirmedReal.has(testKey(t))) : [];
+  if (!real.length) return text;
+  return `${text}\n\nThese tests failed again on a re-run, so they are not flaky: your change broke them, even though you didn't touch their files (most likely through shared code they use, such as a component, a style or a helper). Fix the code so they pass again; don't change or skip the tests:\n${list(real.slice(0, max))}`;
 }
 
 // The feedback from the gates log: whatever failed tests can be read from it, even when the log as a whole can't be
 // (a Playwright list that doesn't add up still leaves the unit tests, and the other way round)
-export const gatesFeedbackFromLog = (output, max = 10) =>
-  gatesFeedback({ e2e: parsePlaywrightFailures(output) ?? [], unit: parseUnitFailures(output) ?? [] }, max);
+export const gatesFeedbackFromLog = (output, max = 10, opts = {}) =>
+  gatesFeedback({ e2e: parsePlaywrightFailures(output) ?? [], unit: parseUnitFailures(output) ?? [] }, max, opts);
+
+// ---- Tests that failed again on a re-run ----
+// A test that failed in the gates and failed again when the gates ran once more is a real failure (usually something
+// the attempt broke through shared code), not a flaky one: later attempts of the run don't re-run the gates for it.
+// confirmedReal: Map<testKey, { attempt, earlier }>, where earlier marks one carried over from a previous run of the issue
+
+// The key of a failed test: "file › title" for an e2e test, "dir/file › title" for a unit test (as in the flaky ledger)
+export const testKey = (t) => flakyItem(t).id;
+
+const allFailed = (failures) => (failures ? [...(failures.e2e ?? []), ...(failures.unit ?? [])] : []);
+
+// Whether to run the gates once more: { retry, known, why }. known: the failed tests that already failed on a re-run
+// ({ key, attempt, earlier }); why: the log line when they are the reason not to
+export function retryDecision(failures, changedFiles, confirmedReal = new Map()) {
+  if (!retryable(failures, changedFiles)) return { retry: false, known: [] };
+  const known = [...new Set(allFailed(failures).map(testKey))]
+    .filter((key) => confirmedReal.has(key))
+    .map((key) => ({ key, ...confirmedReal.get(key) }));
+  if (!known.length) return { retry: true, known };
+  const where = (k) => `attempt ${k.attempt}${k.earlier ? " of an earlier run" : ""}`;
+  const why = `gates: not re-running: ${known.map((k) => `${k.key} already failed on a re-run in ${where(k)}`).join("; ")}`;
+  return { retry: false, known, why };
+}
+
+// The keys of the tests that failed in the first run of the gates and again on the re-run
+export function failedTwice(first, second) {
+  const again = new Set(allFailed(second).map(testKey));
+  return [...new Set(allFailed(first).map(testKey))].filter((key) => again.has(key));
+}
+
+// confirmedReal as JSON, and back. What comes back is marked earlier; anything unreadable gives an empty map
+export const serializeConfirmedReal = (confirmedReal) =>
+  JSON.stringify({ version: 1, tests: Object.fromEntries([...confirmedReal].map(([k, v]) => [k, { attempt: v.attempt }])) }, null, 2);
+
+export function parseConfirmedReal(text) {
+  const map = new Map();
+  try {
+    const data = JSON.parse(text);
+    if (data?.version !== 1 || !data.tests || typeof data.tests !== "object") return map;
+    for (const [key, v] of Object.entries(data.tests)) {
+      if (Number.isInteger(v?.attempt)) map.set(key, { attempt: v.attempt, earlier: true });
+    }
+  } catch { /* none yet, or unreadable */ }
+  return map;
+}
