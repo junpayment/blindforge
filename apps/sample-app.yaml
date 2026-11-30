@@ -13,6 +13,11 @@ agent:
 # Run inside the containers. Install failures exit 97 and count as infrastructure failures.
 installCommand: pnpm install --frozen-lockfile
 gatesCommand: pnpm exec playwright install chromium > /dev/null && pnpm lint && pnpm typecheck && pnpm test && pnpm e2e
+# What the implementing AI runs on its own work before it finishes. agentE2e: "related" (default) runs only the
+# e2e spec files related to its change, "full" the whole suite, "none" no e2e. The gates run the whole suite either way
+# agentCheckCommand: pnpm lint && pnpm typecheck && pnpm test
+# agentE2eCommand: pnpm e2e
+# agentE2e: related
 # Must listen on 0.0.0.0:8787. Hidden tests reach it at http://localhost:8787.
 appCommand: pnpm build && pnpm start --host 0.0.0.0 --port 8787
 healthPath: /api/health

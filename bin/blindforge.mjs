@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { diffFiles, mergeResults, planUnimplementedCheck, unimplementedCheckArgs } from "./unimplemented-check.mjs";
+import { checkNote } from "./agent-check.mjs";
 import { decideExtension, extraAttemptsSetting } from "./extend-attempts.mjs";
 import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
 import { decideRescore } from "./sync-paths.mjs";
@@ -650,9 +651,9 @@ async function run(appName, issue) {
   log(`${target.file}: found tests for all ${target.ids.length} acceptance criteria`);
 
   const gateNote = target.gateIds.length
-    ? `Of the spec's acceptance criteria, ${target.gateIds.join(", ")} are checked by the gates (pnpm lint / typecheck / test / e2e), not by the acceptance tests. Read that section of the spec and also implement the lint rules or tests that satisfy it.`
+    ? `Of the spec's acceptance criteria, ${target.gateIds.join(", ")} are checked by the gates (lint / typecheck / unit tests / e2e), not by the acceptance tests. Read that section of the spec and also implement the lint rules or tests that satisfy it.`
     : "";
-  const prompt = render("implement.md", { issue, title: issueJson.title, body: issueJson.body, specFile: target.file, gateNote });
+  const prompt = render("implement.md", { issue, title: issueJson.title, body: issueJson.body, specFile: target.file, gateNote, checkNote: checkNote(app, "implement") });
 
   try {
     return await implementLoop(ctx, prompt);
@@ -1156,7 +1157,7 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
         log(`attempt ${attempt}: not extending: ${ext.reason}`);
       }
     }
-    prompt = render("fix.md", { failures, hints, specFile: ctx.target.file });
+    prompt = render("fix.md", { failures, hints, specFile: ctx.target.file, checkNote: checkNote(app, "fix") });
   }
   return finish(ctx, false, failures, { attempts: attempt - 1 });
 }
