@@ -100,6 +100,23 @@ test("timeline: several judge calls in one run, one without a verdict", () => {
   assert.deepEqual(tl.judges[1].verdict.implementation, ["A2"]);
 });
 
+test("timeline / pipeline: waiting for a build slot is its own item, not part of the first stage", () => {
+  const ev = (m, msg) => ({ at: iso(m), msg });
+  const base = { file: "slot", command: "build", app: "sample-app", target: "3", pid: 1, startedAt: iso(0), maxAttempts: 3 };
+  const waiting = { ...base, running: true, events: [ev(0, "waiting for a free build slot (3 in use: #1 build, #2 resume, main regress; at most 3 at once)")] };
+  const items = pipeline(waiting, { now: at(7) });
+  assert.deepEqual(items.map((x) => [x.label, x.status]), [["waiting for slot", "current"]]);
+  assert.equal(items[0].ms, min(7));
+  assert.equal(estimate(waiting, [], { now: at(7), minHistory: 0 }), null);
+
+  const started = { ...base, running: true, events: [...waiting.events, ev(20, "got build slot 2/3 after waiting 20m"), ev(21, "issue #3: x")] };
+  const tl = timeline(started, at(25));
+  assert.deepEqual(tl.slotWait, { start: at(0), end: at(20) });
+  assert.equal(tl.segments[0].start, at(20)); // spec starts once the slot is held
+  const strip = pipeline(started, { now: at(25), tl });
+  assert.deepEqual(strip.slice(0, 2).map((x) => [x.stage, x.status, x.ms]), [["slot", "done", min(20)], ["spec", "current", min(5)]]);
+});
+
 test("timeline: judge and re-scoring", () => {
   const tl = timeline(judgedBuild());
   assert.equal(tl.judges.length, 1);

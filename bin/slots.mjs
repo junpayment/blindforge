@@ -1,0 +1,231 @@
+// Build slots: a limit on how many builds run at once on this machine, shared by every blindforge process.
+//
+// The containers of every build share one Docker VM, so a build (or run / resume / holdout / regress) takes a slot
+// before it starts and gives it back when it exits. It doesn't matter who started it: `blindforge queue`, a script or
+// a person. With every slot taken, the command waits (stage "waiting-slot" in `blindforge status`).
+//
+//   state/slots/slot-<k>   one file per held slot (k = 0..N-1): { pid, command, app, target, startedAt, n }
+//
+// - A slot is taken by creating its file with O_EXCL, under a short lock (state/slots/.lock), so two processes never
+//   take the same one, and a slot left by a dead process is removed (reaped) without racing a new holder.
+// - A slot whose pid is gone (killed, crashed) is reaped by the next process that looks, so a build stopped by a
+//   signal frees its slot too. A normal exit or an error removes the file right away (process "exit").
+// - N: the app's `maxParallelBuilds`, otherwise floor(Docker MemTotal / memoryPerBuildGB) as the queue computes it,
+//   and at least 1. The slots are shared by every app (there is one Docker VM); when apps disagree, a process uses the
+//   smallest N among its own and the ones recorded by the current holders.
+// - Off with BLINDFORGE_NO_SLOTS=1 or `maxParallelBuilds: 0`.
+
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { spawnLimited } from "./stall.mjs";
+
+export const DEFAULT_MEMORY_PER_BUILD_GB = 4;
+const DOCKER_INFO_TIMEOUT_MS = 20_000;
+// The commands that start containers for a build, and so take a slot
+export const SLOT_COMMANDS = new Set(["build", "run", "resume", "regress", "holdout"]);
+const LOCK = ".lock";
+const STALE_LOCK_MS = 30_000; // a lock file nobody could read for this long is left over from a crash
+
+// Docker's memory in bytes (`docker info`); throws when Docker doesn't answer
+export function dockerMemTotal() {
+  const res = spawnLimited("docker", ["info", "--format", "{{.MemTotal}}"], { encoding: "utf8", timeout: DOCKER_INFO_TIMEOUT_MS });
+  if (res.error?.code === "ETIMEDOUT") throw new Error(`docker info did not answer within ${DOCKER_INFO_TIMEOUT_MS / 1000}s. Is Docker running?`);
+  if (res.error) throw new Error(`could not run docker: ${res.error.message}`);
+  const bytes = Number(String(res.stdout).trim());
+  if (res.status !== 0 || !Number.isFinite(bytes) || bytes <= 0) {
+    throw new Error(`docker info failed: ${(res.stderr || res.stdout || "").trim() || `exit ${res.status}`}. Is Docker running?`);
+  }
+  return bytes;
+}
+
+// The app's memoryPerBuildGB (default 4)
+export function memoryPerBuildGB(app) {
+  const v = Number(app?.memoryPerBuildGB ?? DEFAULT_MEMORY_PER_BUILD_GB);
+  if (!(v > 0)) throw new Error(`memoryPerBuildGB must be a positive number (got ${app?.memoryPerBuildGB})`);
+  return v;
+}
+
+// Are slots off for this app? (BLINDFORGE_NO_SLOTS=1 or maxParallelBuilds: 0)
+export function slotsDisabled(app, env = process.env) {
+  if (env.BLINDFORGE_NO_SLOTS && env.BLINDFORGE_NO_SLOTS !== "0") return true;
+  return app?.maxParallelBuilds === 0 || app?.maxParallelBuilds === false;
+}
+
+// How many slots this app sees: maxParallelBuilds, else floor(MemTotal / memoryPerBuildGB), at least 1.
+// memTotal is called only when it's needed (it asks Docker)
+export function slotCount(app, memTotal = dockerMemTotal) {
+  const set = app?.maxParallelBuilds;
+  if (set !== undefined && set !== null) {
+    if (!Number.isInteger(set) || set < 0) throw new Error(`maxParallelBuilds must be a whole number of 0 or more (got ${set})`);
+    if (set > 0) return set;
+  }
+  return Math.max(1, Math.floor(memTotal() / 1024 ** 3 / memoryPerBuildGB(app)));
+}
+
+export function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+const slotFile = (dir, k) => join(dir, `slot-${k}`);
+
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// The held slots: [{ k, file, holder }] (holder is null for a file that can't be read)
+export function listSlots(dir) {
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .map((f) => f.match(/^slot-(\d+)$/))
+    .filter(Boolean)
+    .map((m) => ({ k: Number(m[1]), file: join(dir, m[0]), holder: readJson(join(dir, m[0])) }))
+    .sort((a, b) => a.k - b.k);
+}
+
+// "#12 resume, #34 build, main regress"
+export function describeHolders(holders) {
+  return holders.map((h) => {
+    const t = h?.target ?? "?";
+    return `${/^\d+$/.test(String(t)) ? `#${t}` : t} ${h?.command ?? "?"}`;
+  }).join(", ");
+}
+
+// Hold the lock for a moment (a file created with O_EXCL). Returns false when someone else has it
+function lock(dir, { pid, alive, now }) {
+  const file = join(dir, LOCK);
+  try {
+    writeFileSync(file, String(pid), { flag: "wx" });
+    return true;
+  } catch (e) {
+    if (e.code !== "EEXIST") throw e;
+  }
+  // Left over from a process that died holding it?
+  const owner = Number(readJson(file));
+  let stale = false;
+  if (owner > 0) stale = !alive(owner);
+  else {
+    try {
+      stale = now() - statSync(file).mtimeMs > STALE_LOCK_MS;
+    } catch {
+      stale = true; // gone already
+    }
+  }
+  if (stale) rmSync(file, { force: true });
+  return false;
+}
+const unlock = (dir) => rmSync(join(dir, LOCK), { force: true });
+
+// Remove the slots whose process is gone (and files nobody could read for a while). Call under the lock
+function reapLocked(dir, { alive, now }) {
+  const reaped = [];
+  for (const s of listSlots(dir)) {
+    let dead;
+    if (s.holder) dead = !alive(s.holder.pid);
+    else {
+      try {
+        dead = now() - statSync(s.file).mtimeMs > STALE_LOCK_MS;
+      } catch {
+        dead = false;
+      }
+    }
+    if (dead) {
+      rmSync(s.file, { force: true });
+      reaped.push(s);
+    }
+  }
+  return reaped;
+}
+
+// Try once to take a slot. n: this process's slot count.
+// Returns { slot: { k, file, n, info }, reaped } when it got one, or { slot: null, held: [holder], n, reaped } when all are taken
+// (or { slot: null, busy: true } when another process held the lock)
+export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAlive, now = Date.now } = {}) {
+  if (!(Number.isInteger(n) && n >= 1)) throw new Error(`slot count must be a whole number of 1 or more (got ${n})`);
+  mkdirSync(dir, { recursive: true });
+  if (!lock(dir, { pid, alive, now })) return { slot: null, busy: true, held: listSlots(dir).map((s) => s.holder).filter(Boolean), n, reaped: [] };
+  try {
+    const reaped = reapLocked(dir, { alive, now });
+    const held = listSlots(dir);
+    // The smallest N among this process and the current holders (apps may disagree)
+    const limit = Math.min(n, ...held.map((s) => s.holder?.n).filter((x) => Number.isInteger(x) && x >= 1));
+    const holders = held.map((s) => s.holder).filter(Boolean);
+    if (held.length >= limit) return { slot: null, held: holders, n: limit, reaped };
+    const taken = new Set(held.map((s) => s.k));
+    for (let k = 0; ; k++) {
+      if (taken.has(k)) continue;
+      const record = { ...info, pid, n, startedAt: new Date(now()).toISOString() };
+      try {
+        writeFileSync(slotFile(dir, k), JSON.stringify(record, null, 2), { flag: "wx" });
+      } catch (e) {
+        if (e.code === "EEXIST") continue;
+        throw e;
+      }
+      return { slot: { k, file: slotFile(dir, k), n: limit, info: record }, reaped, held: holders };
+    }
+  } finally {
+    unlock(dir);
+  }
+}
+
+// Give a slot back (only if the file is still ours)
+export function releaseSlot(slot, { pid = process.pid } = {}) {
+  if (!slot?.file) return;
+  const holder = readJson(slot.file);
+  if (holder && holder.pid !== pid) return;
+  rmSync(slot.file, { force: true });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Wait until a slot is free and take it. Gives it back when the process exits.
+//   onWait({ held, n, waitedMs, first }): called on the first wait and then every remindMs
+//   signals: while waiting, SIGINT / SIGTERM / SIGHUP end the process (exit 130 / 143 / 129), holding no slot.
+//            Once the slot is held nothing is installed: a handler would hold a signal back until a long synchronous
+//            step (spawnSync) returns. A process killed by a signal leaves its file, and the next process reaps it
+export async function acquireSlot(dir, {
+  n, info, pollMs = 10_000, remindMs = 5 * 60_000, onWait = () => {}, signals = true,
+  pid = process.pid, alive = pidAlive, now = Date.now,
+} = {}) {
+  const started = now();
+  let lastNote = null;
+  const exitOn = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+  const handlers = {};
+  try {
+    for (;;) {
+      const r = tryAcquire(dir, { n, info, pid, alive, now });
+      if (r.slot) {
+        const slot = { ...r.slot, waitedMs: now() - started };
+        process.on("exit", () => releaseSlot(slot, { pid }));
+        return slot;
+      }
+      if (!r.busy && (lastNote === null || now() - lastNote >= remindMs)) {
+        if (signals && lastNote === null) {
+          for (const [sig, code] of Object.entries(exitOn)) {
+            handlers[sig] = () => process.exit(code);
+            process.on(sig, handlers[sig]);
+          }
+        }
+        onWait({ held: r.held, n: r.n, waitedMs: now() - started, first: lastNote === null });
+        lastNote = now();
+      }
+      await sleep(r.busy ? Math.min(pollMs, 50) : pollMs);
+    }
+  } finally {
+    for (const [sig, h] of Object.entries(handlers)) process.removeListener(sig, h);
+  }
+}

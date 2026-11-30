@@ -41,6 +41,7 @@ import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { describeFailure, flakyItem, gatesFeedbackFromLog, parseGatesFailures, retryable } from "./gates-flaky.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
+import { acquireSlot, describeHolders, SLOT_COMMANDS, slotCount, slotsDisabled } from "./slots.mjs";
 import { checkDocker, dockerFailed, keepAwake, spawnLimited, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1854,6 +1855,31 @@ async function preview(appName, ref) {
   return 0;
 }
 
+// A machine-wide build slot (bin/slots.mjs), taken before anything starts, so the time spent waiting counts toward
+// no phase's time limit or stall watchdog. The slot goes back when the process exits
+async function takeBuildSlot(command, app, target) {
+  if (slotsDisabled(app)) return;
+  const n = slotCount(app);
+  const inMin = (ms) => `${Math.round(ms / 60_000)}m`;
+  const slot = await acquireSlot(join(STATE_DIR, "slots"), {
+    n,
+    info: { command, app: app.name, target: String(target) },
+    onWait: ({ held, n: limit, waitedMs, first }) => {
+      if (first) {
+        log(`waiting for a free build slot (${held.length} in use: ${describeHolders(held)}; at most ${limit} at once)`);
+        setStatus({ stage: "waiting-slot" });
+      } else {
+        log(`still waiting for a build slot (${inMin(waitedMs)}; in use: ${describeHolders(held)})`);
+      }
+    },
+  });
+  setStatus({ slot: slot.k });
+  if (current?.stage === "waiting-slot") {
+    log(`got build slot ${slot.k + 1}/${slot.n} after waiting ${inMin(slot.waitedMs)}`);
+    setStatus({ stage: "preparing", slotWaitMs: slot.waitedMs });
+  }
+}
+
 const usage = `usage:
   blindforge status [--once]
   blindforge stats <app> [--since <date>|<N>d] [--json] [--gh] [--state-dir <dir>]   speed and quality numbers from state/ (default: last 7 days)
@@ -1901,7 +1927,8 @@ if (cmd === "status") {
   if (cmd !== "preview") startStatus(cmd, loadApp(rest[0]), rest[1] ?? "main");
   // Long commands keep a Mac awake (caffeinate) until they exit
   if (["build", "run", "holdout", "resume", "regress", "queue"].includes(cmd)) keepAwake(loadApp(rest[0]));
-  commands[cmd](...rest).then(
+  (SLOT_COMMANDS.has(cmd) ? takeBuildSlot(cmd, loadApp(rest[0]), rest[1] ?? "main") : Promise.resolve())
+    .then(() => commands[cmd](...rest)).then(
     (code) => {
       setStatus({ stage: "done", result: code === 0 ? "ok" : "failed", finishedAt: new Date().toISOString() });
       process.exit(code);

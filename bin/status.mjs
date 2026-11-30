@@ -164,6 +164,10 @@ function collect(root) {
   return { runs, queues: readQueues(states), settings, containers: readContainers(), apps: listApps(root), flaky: readFlaky(root) };
 }
 
+// Readable names for stages stored as short keys in the state file (others are shown as they are)
+const STAGE_LABELS = { "waiting-slot": "waiting for slot" };
+const stageLabel = (stage) => STAGE_LABELS[stage] ?? stage ?? "";
+
 // The pipeline strip of a run (✓ done ▶ now ○ not yet ✗ failed ■ stopped)
 const strip = (r, settings, max) => {
   const now = Date.now();
@@ -194,7 +198,7 @@ function render(root, state, data, { monitor, frame = 0, animate = true } = {}) 
       pad(resultLabel(r), 14),
       pad(`${r.app} #${r.target}`, 14),
       pad(r.command, 8),
-      pad(r.running ? (r.stage === "holdout" ? progressLabel(readProgress(r.reportDir)) : r.stage) : (r.pr ? r.pr.replace(/.*\/pull\//, "PR #") : r.stage), 18),
+      pad(r.running ? (r.stage === "holdout" ? progressLabel(readProgress(r.reportDir)) : stageLabel(r.stage)) : (r.pr ? r.pr.replace(/.*\/pull\//, "PR #") : stageLabel(r.stage)), 18),
       pad(attempt, 6),
       pad(duration(r.startedAt, r.finishedAt ? new Date(r.finishedAt).getTime() : r.running ? Date.now() : new Date(r.updatedAt).getTime()), 8),
       `${c.dim}${clock(r.startedAt)}${c.reset}`,
