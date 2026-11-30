@@ -77,6 +77,29 @@ test("pipeline: the strip is squeezed to fit", () => {
   assert.match(line, /▶attempt 1\/3/);
 });
 
+test("timeline: several judge calls in one run, one without a verdict", () => {
+  const ev = (m, msg) => ({ at: iso(m), msg });
+  const tl = timeline({
+    file: "judged-twice", command: "build", app: "sample-app", target: "2", pid: 1, startedAt: iso(0), maxAttempts: 3,
+    events: [
+      ev(1, "attempt 1: agent is working…"),
+      ev(5, "attempt 1: failed — Failed holdout scenarios: A1"),
+      ev(5, "judge: A1 failed in attempt 1. Asking the judge whether the test, the implementation or the spec is wrong"),
+      ev(5, "attempt judge: judge is working…"),
+      ev(6, "judge: no readable verdict.json. Continuing without it"),
+      ev(6, "attempt 2: agent is working…"),
+      ev(10, "attempt 2: failed — Failed holdout scenarios: A2"),
+      ev(10, "judge: A2 failed in attempt 2. Asking the judge whether the test, the implementation or the spec is wrong"),
+      ev(10, "attempt judge: judge is working…"),
+      ev(11, "judge: test - / implementation A2 / spec - / unsure -"),
+      ev(11, "attempt 3: agent is working…"),
+    ],
+  });
+  assert.equal(tl.judges.length, 2);
+  assert.equal(tl.judges[0].verdict, null);
+  assert.deepEqual(tl.judges[1].verdict.implementation, ["A2"]);
+});
+
 test("timeline: judge and re-scoring", () => {
   const tl = timeline(judgedBuild());
   assert.equal(tl.judges.length, 1);

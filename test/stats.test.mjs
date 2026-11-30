@@ -95,6 +95,28 @@ const exception = runFile("build", 5, 400, [
 const ALL = [firstPass, draft, resumed, infra, running, exception];
 const NOW = T0 + 2 * DAY;
 
+test("parseRun: every judge call in a run counts", () => {
+  const raw = runFile("build", 9, 0, [
+    [0, "attempt 1: agent is working…"],
+    [5, "attempt 1: failed — Failed holdout scenarios: A1, A2"],
+    [5, "judge: A1, A2 failed in attempt 1. Asking the judge whether the test, the implementation or the spec is wrong"],
+    [5, "attempt judge: judge is working…"],
+    [6, "judge: test A1 / implementation A2 / spec - / unsure -"],
+    [6, "attempt 2: agent is working…"],
+    [10, "attempt 2: failed — Failed holdout scenarios: A2, A3"],
+    [10, "judge: A2, A3 failed in attempt 2. Asking the judge whether the test, the implementation or the spec is wrong"],
+    [10, "attempt judge: judge is working…"],
+    [11, "judge: test - / implementation A2, A3 / spec - / unsure -"],
+  ], { end: 12, result: "failed" });
+  const run = parseRun(raw);
+  assert.equal(run.judges.length, 2);
+  assert.deepEqual(run.judges.map((j) => j.implementation), [["A2"], ["A2", "A3"]]);
+  assert.equal(run.phases.filter((p) => p.phase === "judge").length, 2);
+  const s = computeStats([raw], { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual(s.wastedAttempts.judgeVerdicts, { runs: 2, test: 1, implementation: 2, spec: 0, unsure: 0 });
+  assert.equal(s.phases.judge.count, 2);
+});
+
 test("phaseOf / humanStopOf / failureCause / errorCause classify each line kind", () => {
   assert.equal(phaseOf("attempt 2: agent is working…"), "agent");
   assert.equal(phaseOf("attempt 1: holdout-writer is working…"), "holdout-writer");

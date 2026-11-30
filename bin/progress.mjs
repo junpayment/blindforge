@@ -145,9 +145,8 @@ export function timeline(run, now = Date.now()) {
         else judges.push({ start: t, verdict: x.verdict, testsFixed: false });
       }
       else if (x.holdoutMerged && judges.length) judges.at(-1).testsFixed = true;
-      else if (!judges.length || judges.at(-1).verdict) {
-        if (/^judge: .* Asking the judge/.test(firstLine(e.msg))) judges.push({ start: t, verdict: null, testsFixed: false });
-      }
+      // Every start line is a new call (a run can ask several times, and a call may end without a verdict)
+      else if (/^judge: .* Asking the judge/.test(firstLine(e.msg))) judges.push({ start: t, verdict: null, testsFixed: false });
     } else if (seg.stage === "regress" && x.result) {
       seg.result = x.result;
       seg.ids = x.ids ?? [];
