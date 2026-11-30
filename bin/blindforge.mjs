@@ -18,7 +18,7 @@
 // 2. Have the AI implement it in the agent container (it can only see the workspace)
 // 3. Commit on the host and run the gates in the gates container
 // 4. Run the acceptance tests in the app / holdout containers (the AI only gets IDs and pass/fail)
-// 5. On failure, go back to 2 (up to maxAttempts)
+// 5. On failure, go back to 2 (up to maxAttempts, plus up to extraAttempts more while it is still improving)
 // 6. On success, push and open a PR; merge it unless it touches exception paths
 //
 // Only this script (on the host) pushes, opens PRs, merges, and creates Releases. The agent container gets no GitHub credentials.
@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { diffFiles, mergeResults, planUnimplementedCheck, unimplementedCheckArgs } from "./unimplemented-check.mjs";
+import { decideExtension, extraAttemptsSetting } from "./extend-attempts.mjs";
 import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
@@ -1010,7 +1011,10 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
   const history = []; // { attempt, gates, ids } per attempt, for the judge
   const judgeCalls = []; // { attempt, ids, from, gatesBroke, implementation } per judge call in this run
   const settings = judgeSettings(app);
-  for (let attempt = 1; attempt <= app.maxAttempts; attempt++) {
+  const extraAttempts = extraAttemptsSetting(app);
+  let limit = app.maxAttempts; // grows by one each time a still-improving run gets another attempt (bin/extend-attempts.mjs)
+  let attempt = 0;
+  for (attempt = 1; attempt <= limit; attempt++) {
     ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}`);
     mkdirSync(ctx.reportDir, { recursive: true });
 
@@ -1084,13 +1088,24 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
         failures = result.failures;
         log(`attempt ${attempt}: still failing — ${failures}`);
         // With the re-score's report, which a later judge call may read
-        history[history.length - 1] = { attempt, gates: true, ids: result.ids, intermittent: result.intermittent === true, reportDir: ctx.reportDir };
+        history[history.length - 1] = {
+          attempt, gates: true, ids: result.ids, intermittent: result.intermittent === true, reportDir: ctx.reportDir, testFixed: outcome.tests ?? [],
+        };
       }
       hints = outcome.hints;
     }
+    if (attempt === limit) {
+      const ext = decideExtension(history, { attempt, maxAttempts: app.maxAttempts, extraAttempts });
+      if (ext.extend) {
+        limit++;
+        log(`attempt ${attempt}: still improving (${ext.reason}); allowing one more attempt (${attempt + 1} of max ${app.maxAttempts + extraAttempts})`);
+      } else if (ext.reason) {
+        log(`attempt ${attempt}: not extending: ${ext.reason}`);
+      }
+    }
     prompt = render("fix.md", { failures, hints, specFile: ctx.target.file });
   }
-  return finish(ctx, false, failures);
+  return finish(ctx, false, failures, { attempts: attempt - 1 });
 }
 
 // Stage only tests/ and scenarios/ in the holdout clone and commit. Anything else the writer touched is discarded
@@ -1170,7 +1185,7 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
   const hints = impls.length > 0
     ? ["", "A review against the spec found these requirements still unmet:", ...impls.map((x) => `- ${x.toImplementer}`), ""].join("\n")
     : "";
-  return { rescore, hints, implementation: impls.map((x) => x.id) };
+  return { rescore, hints, implementation: impls.map((x) => x.id), tests: rescore ? tests.map((x) => x.id) : [] };
 }
 
 // Test findings go to the test writer, who still can't see the implementation. It fixes the tests against the spec
@@ -1357,12 +1372,12 @@ async function resume(appName, issue) {
   }
 }
 
-async function finish(ctx, passed, failures, { holdoutEmpty = false } = {}) {
+async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = ctx.app.maxAttempts } = {}) {
   if (!passed) {
     const url = openPr(ctx, {
       force: true,
       draft: true,
-      body: `🧯 Still failing after ${ctx.app.maxAttempts} attempts. Needs a human.\n\n${failures}\n\nCloses #${ctx.issue}`,
+      body: `🧯 Still failing after ${attempts} attempts. Needs a human.\n\n${failures}\n\nCloses #${ctx.issue}`,
     });
     log(`Finished without passing. Draft PR: ${url}`);
     return 1;

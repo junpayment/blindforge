@@ -114,7 +114,7 @@ blindforge preview my-app <PR>    # run a PR in a container at http://127.0.0.1:
 |---|---|---|
 | `spec` | Drafts a spec from the issue. If the spec PR is already open, it applies your unaddressed review comments. | You |
 | `holdout` | Writes a hidden test for every acceptance-criteria ID. Then checks that every ID has a test and that the tests run against the unimplemented app. The writer reviews why each test fails (or already passes) there, and fixes the tests that fail for the wrong reason. The run against the unimplemented app uses more Playwright workers (`unimplementedCheckWorkers`), and after the review only the tests whose IDs the revision added or changed run again, keeping the earlier results for the rest (all of them run again when a shared helper, a hook or a non-test file changed). | Automatic |
-| `run` | Implements the issue. It refuses to start unless every ID already has a hidden test. | Automatic. It stops for you on exception paths, zero tests, or after `maxAttempts` failures. |
+| `run` | Implements the issue. It refuses to start unless every ID already has a hidden test. | Automatic. It stops for you on exception paths, zero tests, or after `maxAttempts` failures. A run that is still improving at `maxAttempts` (fewer failing hidden tests than its best earlier attempt, only tests the judge just fixed left, or the gates passing again) gets one more attempt at a time, up to `extraAttempts` more. |
 | `build` | `holdout`, then `run` | |
 | `regress` | Runs every hidden test against the base branch, outside of any build. Failures go into one issue on the app repo (IDs and spec numbers only) | — |
 | `resume` | Continues from the issue's open draft PR: brings in the base branch (e.g. a corrected spec), updates the tests if the spec changed, re-scores the existing implementation, and keeps fixing. If the code, the hidden tests, the test selection and the spec are all exactly as they were at the issue's last score (e.g. resuming right after "Finished without passing"), that score is reused instead of running the gates and the holdout again (`reuseScores`) | Same as `run` |
@@ -143,7 +143,7 @@ sequenceDiagram
   participant T as holdout container
 
   H->>H: clone the app repo into a fresh workspace
-  loop up to maxAttempts
+  loop up to maxAttempts (+ extraAttempts while still improving)
     H->>A: the issue and spec (or what failed last time)
     Note over A: Claude implements.<br/>Sees only the workspace.
     A-->>H: changes in the workspace
@@ -343,6 +343,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `holdoutRepo` | Repository of the hidden acceptance tests |
 | `baseBranch` | Branch to build from and merge into |
 | `maxAttempts` | Implement/test rounds before giving up with a draft PR |
+| `extraAttempts` | Attempts allowed beyond `maxAttempts`, one at a time, while the run is still clearly improving (default 3, `0` = stop at `maxAttempts`). See [bin/extend-attempts.mjs](bin/extend-attempts.mjs) |
 | `agent.maxTurns` | Turn limit for each Claude run |
 | `installCommand` | Dependency install. On failure it exits 97, counted as an infrastructure failure. |
 | `gatesCommand` | Lint, typecheck, tests and so on, run after the install |

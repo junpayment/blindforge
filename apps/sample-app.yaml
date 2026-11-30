@@ -5,6 +5,8 @@ baseBranch: main
 
 # How many implement → gates → holdout rounds before giving up (draft PR).
 maxAttempts: 3
+# While still clearly improving at maxAttempts, allow up to this many more, one at a time (0 = stop at maxAttempts).
+extraAttempts: 3
 agent:
   maxTurns: 150
 

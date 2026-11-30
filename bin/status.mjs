@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { listApps, NetMonitor, renderNetwork } from "./network.mjs";
 import { progressLabel, readProgress, renderProgress } from "./holdout-progress.mjs";
 import {
-  appSettings, attemptHistory, estimate, isQueue, lastRunActivity, NO_COLORS, pipeline, renderActivity, renderEstimate,
+  appSettings, attemptHistory, attemptLabel, estimate, isQueue, lastRunActivity, NO_COLORS, pipeline, renderActivity, renderEstimate,
   renderHistory, renderPipeline, renderQueue, timeline,
 } from "./progress.mjs";
 
@@ -189,13 +189,13 @@ function render(root, state, data, { monitor, frame = 0, animate = true } = {}) 
   const start = Math.max(0, Math.min(state.selected - Math.floor(listRows / 2), runs.length - listRows));
   for (const [i, r] of runs.slice(start, start + listRows).entries()) {
     const idx = start + i;
-    const attempt = r.attempt ? `${r.attempt}/${r.maxAttempts}` : "";
+    const attempt = r.attempt ? attemptLabel(r.attempt, r) : "";
     const row = [
       pad(resultLabel(r), 14),
       pad(`${r.app} #${r.target}`, 14),
       pad(r.command, 8),
       pad(r.running ? (r.stage === "holdout" ? progressLabel(readProgress(r.reportDir)) : r.stage) : (r.pr ? r.pr.replace(/.*\/pull\//, "PR #") : r.stage), 18),
-      pad(attempt, 4),
+      pad(attempt, 6),
       pad(duration(r.startedAt, r.finishedAt ? new Date(r.finishedAt).getTime() : r.running ? Date.now() : new Date(r.updatedAt).getTime()), 8),
       `${c.dim}${clock(r.startedAt)}${c.reset}`,
     ].join(" ");
