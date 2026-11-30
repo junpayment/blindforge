@@ -116,7 +116,7 @@ blindforge preview my-app <PR>    # run a PR in a container at http://127.0.0.1:
 | `run` | Implements the issue. It refuses to start unless every ID already has a hidden test. | Automatic. It stops for you on exception paths, zero tests, or after `maxAttempts` failures. |
 | `build` | `holdout`, then `run` | |
 | `regress` | Runs every hidden test against the base branch, outside of any build. Failures go into one issue on the app repo (IDs and spec numbers only) | — |
-| `resume` | Continues from the issue's open draft PR: brings in the base branch (e.g. a corrected spec), updates the tests if the spec changed, re-scores the existing implementation, and keeps fixing | Same as `run` |
+| `resume` | Continues from the issue's open draft PR: brings in the base branch (e.g. a corrected spec), updates the tests if the spec changed, re-scores the existing implementation, and keeps fixing. If the code, the hidden tests, the test selection and the spec are all exactly as they were at the issue's last score (e.g. resuming right after "Finished without passing"), that score is reused instead of running the gates and the holdout again (`reuseScores`) | Same as `run` |
 | `deploy` | Tags `main` and creates a GitHub Release | |
 
 ### Reviewing a spec
@@ -333,6 +333,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `resolveConflicts` | When `resume` merges the base branch and it conflicts, have the AI resolve the conflicts (keeping both sides' changes), then check that the merge is committed with no conflict markers left; if not, the merge is aborted and `resume` stops as before (default `true`, `false` = always stop for a human) |
 | `repeatCheck` | After a pass, run this spec's tests this many more times without retries (default 3, 0 = off) |
 | `syncIgnorePaths` | Globs (`**`, `*`, `?`) for base-branch changes that don't need a re-score. If the base moves during a build and only these paths changed (and the hidden tests didn't), the base is merged in without scoring again (default `["specs/**", "docs/**", "design/**", "**/*.md"]`; `[]` = always re-score) |
+| `reuseScores` | Every score is recorded in `state/scores/`. On `resume`, if the workspace tree, the hidden tests' tree, the test selection and the spec are the same as at the last score, reuse it (same feedback, same pass handling) instead of scoring again. A run without a usable report (HARNESS) is never reused (default `true`, `false` = always re-score) |
 | `timeouts` | Time limits in minutes per phase: `agent` (30), `gates` (15), `holdout` (20), `holdoutWriter` (20, the test-writing AI) and `regress` (45, the full run). Set only the ones you want to change. The older key `timeoutsMinutes` still works; `timeouts` wins where both set a phase |
 | `stallMinutes` | Stop a phase whose output hasn't grown for this many minutes (default 10, `0` = off) |
 | `caffeinate` | On macOS, keep the Mac awake while `build`, `run`, `holdout`, `resume` and `regress` run (default `true`) |
