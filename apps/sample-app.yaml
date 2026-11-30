@@ -41,6 +41,8 @@ regressAfterMerge: false
 repeatCheck: 3
 # When the gates fail only on e2e tests in files the attempt didn't change, run the gates once more (false turns it off)
 # gatesRetryUnrelated: true
+# When resume merges the base branch and it conflicts, have the AI resolve it (false: stop for a human)
+# resolveConflicts: true
 
 # Time limits in minutes per phase. A phase that runs over is tried once more, then the build stops
 # as an infrastructure failure. Set only the ones you want to change (older configs may call this timeoutsMinutes)

@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { decideRescore } from "./sync-paths.mjs";
+import { mergeBase } from "./conflicts.mjs";
 import { allUnrelated, flakyItem, gatesFeedback, parsePlaywrightFailures } from "./gates-flaky.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
 import { checkDocker, dockerFailed, keepAwake, spawnLimited, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
@@ -917,7 +918,7 @@ async function passedOn(ctx, result) {
     const url = openPr(ctx, {
       force: true,
       draft: true,
-      body: `🔀 Passed the gates and the holdout, but ${ctx.app.baseBranch} changed meanwhile (another build merged) and conflicts with this branch. Run \`blindforge build ${ctx.app.name} ${ctx.issue}\` again to start from the new ${ctx.app.baseBranch}, or resolve the conflict by hand.\n\nCloses #${ctx.issue}`,
+      body: `🔀 Passed the gates and the holdout, but ${ctx.app.baseBranch} changed meanwhile (another build merged) and conflicts with this branch. Run \`blindforge resume ${ctx.app.name} ${ctx.issue}\` to have the AI resolve the conflict and continue, \`blindforge build ${ctx.app.name} ${ctx.issue}\` again to start from the new ${ctx.app.baseBranch}, or resolve the conflict by hand.\n\nCloses #${ctx.issue}`,
     });
     log(`Conflicts with the new ${ctx.app.baseBranch}. Draft PR: ${url}`);
     return { done: true, code: 1 };
@@ -1200,6 +1201,21 @@ function updateTestsForSpecChange(ctx, diff) {
     `🤖 ${ctx.target.file} was corrected after its tests were written. The test writer updated the tests for the changed rows.\n\n\`\`\`diff\n${diff}\n\`\`\``);
 }
 
+// The base branch conflicts with the issue branch on resume: the merge is in progress in the workspace, and the AI
+// (the same agent container the attempts use) resolves it in the working tree. bin/conflicts.mjs commits and checks the result
+// Conflicts in exception paths are resolved too: finish() still sees them in the diff and leaves the PR for a human
+function resolveConflicts(ctx, conflicted) {
+  ctx.reportDir = join(ctx.reportRoot, "resolve-conflicts");
+  mkdirSync(ctx.reportDir, { recursive: true });
+  const base = ctx.app.baseBranch;
+  runAgent(ctx, render("resolve-conflicts.md", {
+    base, branch: ctx.branch, files: conflicted.map((f) => `- \`${f}\``).join("\n"),
+  }), "conflicts");
+  // Same rule as the attempts: the AI's changes under .github are never kept. The issue branch never changes them,
+  // so the merge result there is the base branch's
+  discardForbidden({ ...ctx, baseSha: sh("git", ["-C", ctx.workspace, "rev-parse", `origin/${base}`]) });
+}
+
 // Continue from the open draft PR of an issue: bring in the base branch (e.g. a corrected spec),
 // update the tests if the spec changed, score the existing implementation, and keep fixing if needed
 async function resume(appName, issue) {
@@ -1222,7 +1238,13 @@ async function resume(appName, issue) {
   git("checkout", "-q", "-b", ctx.branch, `origin/${ctx.branch}`);
   const base = `origin/${app.baseBranch}`;
   const oldBase = git("merge-base", "HEAD", base);
-  if (spawnSync("git", ["-C", ctx.workspace, "merge", "-q", "--no-edit", base]).status !== 0) {
+  const merge = await mergeBase(ctx.workspace, base, {
+    enabled: app.resolveConflicts !== false,
+    exceptions: app.exceptions,
+    log,
+    resolve: ({ conflicted }) => resolveConflicts(ctx, conflicted),
+  });
+  if (!merge.ok) {
     throw new Error(`Merging ${app.baseBranch} into ${ctx.branch} conflicts. Resolve it by hand, or run blindforge build to start over`);
   }
   ctx.baseSha = git("rev-parse", base);
