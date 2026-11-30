@@ -35,7 +35,7 @@ import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
-import { checkDocker, dockerFailed, keepAwake, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
+import { checkDocker, dockerFailed, keepAwake, spawnLimited, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -259,10 +259,10 @@ function prepareCaches() {
   // Rebuild the image from this checkout's Dockerfile (a few seconds from cache if nothing changed).
   // Prevents running on a stale image whose volume or tool assumptions have drifted
   // Docker that has stopped answering never returns, so every call here has a time limit
-  const build = spawnSync("docker", ["build", "-q", "-f", join(ROOT, "agent.Dockerfile"), "-t", "blindforge-agent", ROOT], { encoding: "utf8", timeout: 30 * 60_000 });
+  const build = spawnLimited("docker", ["build", "-q", "-f", join(ROOT, "agent.Dockerfile"), "-t", "blindforge-agent", ROOT], { encoding: "utf8", timeout: 30 * 60_000 });
   if (build.status !== 0) throw new InfraError(`Could not build the factory image: ${timedOut(build) ? "Docker did not answer within 30 minutes" : build.stderr}`);
   for (const v of CACHE_VOLUMES) {
-    const res = spawnSync("docker", ["run", "--rm", "-u", "root", "-v", `${v}:/v`, "blindforge-agent", "chown", "pwuser:pwuser", "/v"], { encoding: "utf8", timeout: 5 * 60_000 });
+    const res = spawnLimited("docker", ["run", "--rm", "-u", "root", "-v", `${v}:/v`, "blindforge-agent", "chown", "pwuser:pwuser", "/v"], { encoding: "utf8", timeout: 5 * 60_000 });
     if (res.status !== 0) throw new InfraError(`Could not prepare cache volume ${v}: ${timedOut(res) ? "Docker did not answer within 5 minutes" : res.stderr}`);
   }
   cachesReady = true;
@@ -294,8 +294,10 @@ function compose(ctx, args, { capture = false, stdio, timeoutMin, watch, keepUp 
   const stallMin = watch ? stallMinutes(ctx.app) : 0;
   const marker = stallMin ? join(tmpdir(), `blindforge-stall-${process.pid}-${++watchSeq}`) : null;
   const quick = args.includes("down") || (args.includes("logs") && !args.includes("-f"));
-  const res = spawnSync(stallMin ? process.execPath : "docker", stallMin ? [STALL_SCRIPT, "docker", ...base, ...args] : [...base, ...args], {
-    env: stallMin ? { ...env, ...watchEnv({ stallMs: stallMin * 60_000, files: Array.isArray(watch) ? watch : [], marker }) } : env,
+  // Always under the watchdog (with no stall check unless `watch`), so a time limit stops the whole process tree:
+  // spawnSync's own timeout sends one SIGTERM to `docker` only, which a frozen Docker Desktop on macOS ignores
+  const res = spawnSync(process.execPath, [STALL_SCRIPT, "docker", ...base, ...args], {
+    env: { ...env, ...watchEnv({ stallMs: stallMin * 60_000, files: Array.isArray(watch) ? watch : [], marker }) },
     encoding: "utf8",
     stdio: stdio ?? (capture ? ["ignore", "pipe", "pipe"] : "inherit"),
     maxBuffer: 64 * 1024 * 1024,
@@ -314,8 +316,8 @@ function compose(ctx, args, { capture = false, stdio, timeoutMin, watch, keepUp 
   if (args.includes("run") || args.includes("down")) {
     // keepUp: the caller still needs the project's other containers (their logs) and takes it down itself
     if (keepUp) return res;
-    if (args.includes("run")) spawnSync("docker", [...base, "down", "--remove-orphans"], { env, stdio: "ignore", timeout: 120_000 });
-    spawnSync("docker", ["network", "rm", `${ctx.project}_default`], { stdio: "ignore", timeout: 60_000 });
+    if (args.includes("run")) spawnLimited("docker", [...base, "down", "--remove-orphans"], { env, stdio: "ignore", timeout: 120_000 });
+    spawnLimited("docker", ["network", "rm", `${ctx.project}_default`], { stdio: "ignore", timeout: 60_000 });
   }
   return res;
 }
@@ -453,7 +455,7 @@ function runHoldout(ctx, { grep, args, label } = {}) {
       const ps = compose(ctx, ["--profile", "holdout", "ps", "-a", "-q"], { capture: true });
       const ids = (ps.stdout ?? "").split("\n").filter(Boolean);
       const states = ids.length
-        ? spawnSync("docker", ["inspect", "--format", "{{.Name}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", ...ids], { encoding: "utf8", timeout: 60_000 }).stdout ?? ""
+        ? spawnLimited("docker", ["inspect", "--format", "{{.Name}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", ...ids], { encoding: "utf8", timeout: 60_000 }).stdout ?? ""
         : "";
       const status = (r) => (r ? `exit ${r.status ?? "-"} signal ${r.signal ?? "-"} error ${r.error?.code ?? "-"}` : "not run");
       writeFileSync(join(ctx.reportDir, "compose.log"),

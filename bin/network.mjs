@@ -6,9 +6,10 @@
 //     That traffic doesn't show up in the byte counts, so it counts as flowing while holdout is up and app is healthy
 // - Arrows point from the side that connects to the side that answers. While data flows, » moves along the arrow
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { spawnLimited } from "./stall.mjs";
 
 // NO_COLOR: plain text (the symbols still carry the meaning)
 const c = process.env.NO_COLOR ? new Proxy({}, { get: () => "" }) : {
@@ -98,7 +99,7 @@ export class NetMonitor {
 
   // Read once (for --once). Rates aren't available, so only totals
   snapshot() {
-    const res = spawnSync("docker", ["stats", "--no-stream", "--format", "{{json .}}"], { encoding: "utf8", timeout: 15_000 });
+    const res = spawnLimited("docker", ["stats", "--no-stream", "--format", "{{json .}}"], { encoding: "utf8", timeout: 15_000 });
     for (const line of (res.stdout ?? "").split("\n")) {
       try { this.add(JSON.parse(line)); } catch { /* empty line */ }
     }

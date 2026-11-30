@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DEFAULT_TIMEOUTS, dockerFailed, lastActivity, STALL_SCRIPT, stallMinutes, stopped, stopReason, timeouts, waitForDocker, watchEnv } from "../bin/stall.mjs";
+import { DEFAULT_TIMEOUTS, dockerFailed, lastActivity, spawnLimited, STALL_SCRIPT, stallMinutes, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "../bin/stall.mjs";
 
 test("timeouts: defaults, the old timeoutsMinutes key, and timeouts over it", () => {
   assert.deepEqual(timeouts({}), DEFAULT_TIMEOUTS);
@@ -93,6 +93,33 @@ test("watchdog: a timeout from spawnSync stops the command too", () => {
   });
   assert.equal(res.error?.code, "ETIMEDOUT");
   assert.ok(Date.now() - started < 10_000);
+});
+
+test("spawnLimited: passes output and exit code through", () => {
+  const res = spawnLimited("sh", ["-c", "echo out; echo err >&2; exit 97"], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(res.status, 97);
+  assert.equal(res.stdout, "out\n");
+  assert.equal(res.stderr, "err\n");
+  assert.equal(timedOut(res), false);
+});
+
+test("spawnLimited: a timeout returns even when the command and its child ignore SIGTERM, and stops both", () => {
+  // Like a frozen Docker Desktop on macOS: `docker` waits on the `com.docker.cli` it runs, and neither exits on SIGTERM.
+  // Plain spawnSync with a timeout would wait the full 300 seconds here
+  const dir = mkdtempSync(join(tmpdir(), "stall-test-"));
+  const pidFile = join(dir, "pid");
+  try {
+    const started = Date.now();
+    const res = spawnLimited("sh", ["-c", `trap "" TERM; sleep 300 & echo $! > ${pidFile}; wait`], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 1_500, killMs: 500,
+    });
+    assert.equal(timedOut(res), true);
+    assert.ok(Date.now() - started < 10_000, `took ${Date.now() - started}ms`);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    assert.throws(() => process.kill(pid, 0), "the grandchild is gone too");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("stopped: time limit, watchdog and docker's own error (exit 125) are infrastructure; the command's own exit codes are not", () => {
