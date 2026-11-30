@@ -106,6 +106,7 @@ blindforge deploy my-app          # creates a deploy-YYYYMMDD-N release
 
 # Watch
 blindforge status                 # live TUI (--once to print once)
+blindforge stats my-app           # speed and quality numbers over the last 7 days
 blindforge preview my-app <PR>    # run a PR in a container at http://127.0.0.1:8787
 ```
 
@@ -307,6 +308,26 @@ blindforge status
 
   A small Playwright reporter (`reporter/progress-reporter.cjs`) is mounted read-only into the holdout container and writes test titles and outcomes to `reports/.../progress.jsonl` on the host. It records no test code and no error details, and the implementing AI never sees it.
 - The events of the selected run, plus the AI's recent tool calls while it works
+
+## Measuring speed (`blindforge stats`)
+
+```
+blindforge stats <app> [--since <date>|<N>d] [--json] [--gh] [--state-dir <dir>]
+```
+
+Computes speed and quality numbers from the run files blindforge already writes to `state/` (the same ones `status` reads), so you can compare before and after a change to the factory. `--since` defaults to 7 days ago (`--since 2026-03-01` or `--since 14d`). `--json` prints everything for scripts. It works offline; `--gh` also asks `gh issue view` when each issue was closed, which catches PRs merged by hand (exception paths). `--state-dir` reads another `state/` directory.
+
+The window applies to merges (KPIs 1–3) and to the runs that started in it (4, 5, 7) or the stops that happened in it (6). Lead time still counts from the issue's first run, even if that was before the window.
+
+1. **Lead time**: first `build` / `resume` / `run` / `holdout` run of an issue → its `Merged:` event (with `--gh`, the issue's `closedAt`). Median and p90, plus how many merged and how many are still open.
+2. **First-pass rate**: share of merged issues that merged from their only run (one build, no resume, no stop for a person).
+3. **Attempts per merged issue**: implementing-AI runs (`attempt N: agent is working…`) over all of the issue's runs. Median and mean.
+4. **Wasted attempts**: AI attempts that didn't pass, by the cause of the failure: infra (the holdout couldn't run, Docker errors, exit 125, a failed clone), stall (cut off for no output or the time limit), flaky (failed only when repeated), gates, holdout. Also the infra / stall / flaky retries that happened inside attempts, and the judge's verdicts (how many judge calls blamed the test, the implementation, the spec).
+5. **Time by phase**: total and per-occurrence median of agent, gates, holdout, holdout-writer (including the new tests' run against the unimplemented app) and judge. A phase runs from its start line to the next event; `… Retrying` lines don't end it.
+6. **Human wait**: from a stop for a person (exception paths, `Finished without passing`, the judge waiting or finding a spec problem, a zero-test holdout, a conflict, an error that isn't infrastructure) to the issue's next run or its merge. Total and median of the finished waits; waits still going are shown apart.
+7. **Runs stopped by infra**: runs that ended with an infrastructure error or a stall that happened twice.
+
+Runs without `finishedAt` (still running, or killed) count as unfinished: their open attempts aren't counted as wasted and their last phase isn't timed.
 
 ## App config (`apps/<app>.yaml`)
 

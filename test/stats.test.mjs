@@ -1,0 +1,280 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  computeStats, dur, errorCause, failureCause, ghIssueInfo, humanStopOf, median, parseArgs, parseRun, percentile, phaseOf,
+  readRuns, renderStats, statsMain, width,
+} from "../bin/stats.mjs";
+
+// Synthetic runs of an imaginary app "sample-app" (IDs A1, A2 …), minutes from T0
+const T0 = Date.parse("2026-03-02T00:00:00Z");
+const iso = (min) => new Date(T0 + min * 60_000).toISOString();
+const MIN = 60_000;
+const DAY = 24 * 60 * MIN;
+
+function runFile(command, target, start, events, { end = null, result = end === null ? undefined : "ok", app = "sample-app" } = {}) {
+  return {
+    file: `${app}-${command}-${target}-${start}.json`, command, app, target: String(target), pid: 1, startedAt: iso(start),
+    stage: end === null ? "AI working" : "done", result, finishedAt: end === null ? undefined : iso(end),
+    events: events.map(([min, msg]) => ({ at: iso(min), msg })),
+  };
+}
+
+// Issue 1: passes on the first attempt and merges (first pass)
+const firstPass = runFile("build", 1, 0, [
+  [0, "issue #1: add a thing"],
+  [1, "attempt 1: holdout-writer is working…"],
+  [3, "holdout: acceptance tests (2 new tests against the unimplemented app)"],
+  [4, "attempt 1: reviewing results against the unimplemented app (2 failing, 0 passing already)"],
+  [5, "Merged the holdout: https://example.com/holdout/pull/1"],
+  [5, "attempt 1: agent is working…"],
+  [15, "gates: lint / types / unit / E2E"],
+  [18, "holdout: acceptance tests (2 IDs of specs/001-thing.md + @golden)"],
+  [20, "attempt 1: passed"],
+  [21, "Merged: https://example.com/app/pull/2"],
+], { end: 22 });
+
+// Issue 2: gates fail, holdout fails, the judge says the test is wrong, then it runs out of attempts.
+// A person fixes things and resumes 60 minutes later; the resume merges
+const draft = runFile("build", 2, 0, [
+  [0, "attempt 1: agent is working…"],
+  [10, "gates: lint / types / unit / E2E"],
+  [12, "attempt 1: failed — Failed: gates (one of lint / typecheck / test / e2e)"],
+  [12, "attempt 2: agent is working…"],
+  [20, "gates: lint / types / unit / E2E"],
+  [22, "holdout: acceptance tests (2 IDs of specs/002-other.md + @golden)"],
+  [25, "attempt 2: failed — Failed holdout scenarios: A1"],
+  [25, "judge: A1 failed in two attempts in a row. Asking the judge whether the test, the implementation or the spec is wrong"],
+  [25, "attempt judge: judge is working…"],
+  [26, "judge: test A1 / implementation - / spec - / unsure -"],
+  [26, "attempt 3: agent is working…"],
+  [30, "gates: lint / types / unit / E2E"],
+  [31, "holdout: acceptance tests (2 IDs of specs/002-other.md + @golden)"],
+  [33, "attempt 3: failed — Failed holdout scenarios when repeated (intermittent): A2"],
+  [34, "Finished without passing. Draft PR: https://example.com/app/pull/3"],
+], { end: 34, result: "failed" });
+const resumed = runFile("resume", 2, 94, [
+  [94, "issue #2: resuming from https://example.com/app/pull/3"],
+  [95, "attempt 1: scoring the existing implementation"],
+  [95, "gates: lint / types / unit / E2E"],
+  [97, "holdout: acceptance tests (2 IDs of specs/002-other.md + @golden)"],
+  [99, "attempt 1: passed"],
+  [100, "Merged: https://example.com/app/pull/3"],
+], { end: 101 });
+
+// Issue 3: the holdout can't run twice (infrastructure), after an output stall that was retried
+const infra = runFile("build", 3, 200, [
+  [200, "attempt 1: agent is working…"],
+  [215, "agent produced no output for 15 minutes, so it was stopped. Retrying"],
+  [230, "gates: lint / types / unit / E2E"],
+  [232, "holdout: acceptance tests (2 IDs of specs/003-x.md + @golden)"],
+  [240, "Could not run the holdout: the app did not start (e.g. dependency install failed) (infrastructure). Retrying"],
+  [241, "holdout: acceptance tests (2 IDs of specs/003-x.md + @golden)"],
+  [250, "Could not run the holdout: the app did not start (e.g. dependency install failed) (infrastructure)."],
+  [250, "Error: Could not run the holdout twice. Logs: /tmp/x/compose.log"],
+], { end: 250, result: "error" });
+
+// Issue 4: still running (no finishedAt), with an unknown line
+const running = runFile("build", 4, 300, [
+  [300, "attempt 1: agent is working…"],
+  [301, "something nobody has seen before"],
+  [302, "attempt 1: agent is working…"],
+]);
+
+// Issue 5: exception paths: waits for a person, who merges by hand (only gh knows)
+const exception = runFile("build", 5, 400, [
+  [400, "attempt 1: agent is working…"],
+  [410, "gates: lint / types / unit / E2E"],
+  [412, "holdout: acceptance tests (2 IDs of specs/005-y.md + @golden)"],
+  [414, "attempt 1: passed"],
+  [415, "Hit exception paths; waiting for approval: https://example.com/app/pull/6"],
+], { end: 415 });
+
+const ALL = [firstPass, draft, resumed, infra, running, exception];
+const NOW = T0 + 2 * DAY;
+
+test("phaseOf / humanStopOf / failureCause / errorCause classify each line kind", () => {
+  assert.equal(phaseOf("attempt 2: agent is working…"), "agent");
+  assert.equal(phaseOf("attempt 1: holdout-writer is working…"), "holdout-writer");
+  assert.equal(phaseOf("attempt judge: judge is working…"), "judge");
+  assert.equal(phaseOf("gates: lint / types / unit / E2E"), "gates");
+  assert.equal(phaseOf("gates: only e2e tests in files this attempt didn't change failed (a.spec.ts). Running the gates once more"), "gates");
+  assert.equal(phaseOf("holdout: acceptance tests (3 new tests against the unimplemented app)"), "holdout-writer");
+  assert.equal(phaseOf("holdout: acceptance tests (this spec's tests 3 more times, no retries)"), "holdout");
+  assert.equal(phaseOf("Merged: https://example.com/app/pull/1"), null);
+
+  assert.equal(humanStopOf("Hit exception paths; waiting for approval: https://example.com/p/1"), "approval");
+  assert.equal(humanStopOf("judge: waiting for a human: https://example.com/p/1"), "judge");
+  assert.equal(humanStopOf("judge: spec problem. Spec PR: https://example.com/p/2. Draft: https://example.com/p/1"), "spec");
+  assert.equal(humanStopOf("Finished without passing. Draft PR: https://example.com/p/1"), "draft");
+  assert.equal(humanStopOf("The holdout had 0 scenarios; waiting for a human to check: https://example.com/p/1"), "empty-holdout");
+  assert.equal(humanStopOf("Conflicts with the new main. Draft PR: https://example.com/p/1"), "conflict");
+  assert.equal(humanStopOf("Merged the holdout: https://example.com/p/1"), null);
+
+  assert.equal(failureCause("Failed: gates (one of lint / typecheck / test / e2e)"), "gates");
+  assert.equal(failureCause("Failed holdout scenarios: A1, A2"), "holdout");
+  assert.equal(failureCause("Failed holdout scenarios when repeated (intermittent): A1"), "flaky");
+  assert.equal(failureCause("something else"), "other");
+
+  assert.equal(errorCause("Error: Could not run the holdout twice. Logs: x"), "infra");
+  assert.equal(errorCause("Error: agent produced no output for 15 minutes twice. Log: x"), "stall");
+  assert.equal(errorCause("Error: holdout-writer did not finish within 60 minutes twice. Log: x"), "stall");
+  assert.equal(errorCause("Error: gates failed twice: Docker did not answer. Log: x"), "infra");
+  assert.equal(errorCause("Error: Command failed: gh repo clone example/app /tmp/x"), "infra");
+  assert.equal(errorCause("Error: No open PR for blindforge/issue-9. Run blindforge build to start from scratch"), "other");
+});
+
+test("parseRun: phase durations run from the start line to the next event, and the last one to finishedAt", () => {
+  const r = parseRun(firstPass);
+  const d = r.phases.map((p) => [p.phase, (p.end - p.start) / MIN]);
+  assert.deepEqual(d, [["holdout-writer", 2], ["holdout-writer", 1], ["agent", 10], ["gates", 3], ["holdout", 2]]);
+  assert.equal(r.mergedAt, Date.parse(iso(21)));
+  assert.deepEqual(r.attempts.map((a) => [a.n, a.kind, a.outcome]), [[1, "agent", "passed"]]);
+  assert.equal(r.issue, "1");
+});
+
+test("parseRun: retry lines keep the phase going; infra and stall incidents are counted; the error stops the attempt", () => {
+  const r = parseRun(infra);
+  const agent = r.phases.find((p) => p.phase === "agent");
+  assert.equal((agent.end - agent.start) / MIN, 30); // the stall's "Retrying" didn't end it
+  assert.deepEqual(r.incidents.map((i) => i.kind), ["stall", "infra", "infra"]);
+  assert.equal(r.stopped, "infra");
+  assert.deepEqual(r.attempts.map((a) => [a.outcome, a.cause]), [["stopped", "infra"]]);
+  assert.deepEqual(r.humanStops, []); // an infrastructure stop isn't a person's turn
+});
+
+test("parseRun: an error that isn't infrastructure waits for a person; a run still going leaves its last phase open", () => {
+  const err = parseRun(runFile("resume", 9, 0, [[0, "Error: No open PR for blindforge/issue-9. Run blindforge build"]], { end: 0, result: "error" }));
+  assert.equal(err.stopped, "other");
+  assert.deepEqual(err.humanStops.map((s) => s.kind), ["error"]);
+
+  const r = parseRun(running);
+  assert.equal(r.done, false);
+  assert.equal(r.phases.at(-1).end, null);
+  assert.equal(r.phases[0].end, Date.parse(iso(301))); // the unknown line ends the phase
+  assert.deepEqual(r.attempts.map((a) => a.outcome), ["open", "open"]);
+});
+
+test("parseRun: robust to missing events, bad timestamps and non-issue runs", () => {
+  assert.deepEqual(parseRun({ command: "deploy", app: "sample-app", target: "main", startedAt: iso(0) }).phases, []);
+  assert.equal(parseRun({ command: "regress", target: "main", events: [] }).issue, null);
+  const r = parseRun({ command: "build", target: "7", startedAt: iso(0), events: [{ at: "nope", msg: "attempt 1: agent is working…" }, { msg: null }] });
+  assert.deepEqual(r.attempts, []);
+});
+
+test("median / percentile / dur / width", () => {
+  assert.equal(median([]), null);
+  assert.equal(median([3, 1, 2]), 2);
+  assert.equal(median([1, 2, 3, 4]), 2.5);
+  assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90), 9);
+  assert.equal(percentile([5], 90), 5);
+  assert.equal(dur(null), "-");
+  assert.equal(dur(30_000), "30s");
+  assert.equal(dur(12 * MIN), "12m");
+  assert.equal(dur(125 * MIN), "2h05m");
+  assert.equal(dur(2 * DAY + 4 * 60 * MIN), "2d04h");
+  assert.equal(width("abc"), 3);
+  assert.equal(width("マージ"), 6);
+});
+
+test("computeStats: lead time, first pass, attempts, wasted attempts by cause, phases, human wait, infra stops", () => {
+  const s = computeStats(ALL, { app: "sample-app", since: T0, now: NOW });
+  // Merged: #1 (22 → 21 min) and #2 (0 → 100 min). #5 merged by hand isn't visible without gh. Open: #3, #4, #5
+  assert.equal(s.leadTime.merged, 2);
+  assert.equal(s.leadTime.open, 3);
+  assert.equal(s.leadTime.medianMs, (21 + 100) / 2 * MIN);
+  assert.equal(s.leadTime.p90Ms, 100 * MIN);
+  assert.deepEqual(s.firstPass, { merged: 2, firstPass: 1, rate: 0.5 });
+  // #1: 1 agent attempt; #2: 3 in the build (the resume only scored)
+  assert.deepEqual(s.attemptsPerMerged, { median: 2, mean: 2 });
+
+  const w = s.wastedAttempts;
+  assert.equal(w.attempts, 1 + 3 + 1 + 2 + 1);
+  assert.equal(w.wasted, 4);
+  assert.deepEqual(w.byCause, { infra: 1, stall: 0, flaky: 1, gates: 1, holdout: 1, other: 0 });
+  assert.equal(w.share.gates, 0.25);
+  assert.deepEqual(w.incidents, { infra: 2, stall: 1, flaky: 0 });
+  assert.deepEqual(w.judgeVerdicts, { runs: 1, test: 1, implementation: 0, spec: 0, unsure: 0 });
+
+  assert.equal(s.phases.judge.count, 1);
+  assert.equal(s.phases.judge.totalMs, MIN);
+  assert.equal(s.phases.agent.count, 1 + 3 + 1 + 1 + 1); // #4's last agent phase is still open
+  assert.equal(s.phases.gates.medianMs, 2 * MIN);
+
+  // #2 waited 60 minutes (draft at 34 → resume at 94). #5 still waits (approval at 415)
+  assert.equal(s.humanWait.closed, 1);
+  assert.equal(s.humanWait.totalMs, 60 * MIN);
+  assert.equal(s.humanWait.open, 1);
+  assert.equal(s.humanWait.openMs, NOW - Date.parse(iso(415)));
+  assert.deepEqual(s.humanWait.byKind, { draft: 1, approval: 1 });
+
+  assert.deepEqual(s.stoppedByInfra, { runs: 1, infra: 1, stall: 0 });
+  assert.deepEqual(s.runs, { total: 6, unfinished: 1 });
+});
+
+test("computeStats: gh's closedAt counts as the merge and ends the wait", () => {
+  const issueInfo = new Map([["5", { closedAt: iso(475) }]]);
+  const s = computeStats(ALL, { app: "sample-app", since: T0, now: NOW, issueInfo });
+  assert.equal(s.leadTime.merged, 3);
+  assert.equal(s.humanWait.closed, 2);
+  assert.equal(s.humanWait.totalMs, 120 * MIN);
+  assert.equal(s.humanWait.open, 0);
+  assert.equal(s.issues.find((i) => i.issue === "5").leadMs, 75 * MIN);
+  // closedAt before the first run is ignored
+  const early = computeStats(ALL, { app: "sample-app", since: T0, now: NOW, issueInfo: new Map([["1", { closedAt: iso(-10) }]]) });
+  assert.equal(early.issues.find((i) => i.issue === "1").leadMs, 21 * MIN);
+});
+
+test("computeStats: --since keeps run-level numbers in the window, but lead time counts from the issue's first run", () => {
+  const since = T0 + 90 * MIN; // after #1 and #2's build, before #2's resume
+  const s = computeStats(ALL, { app: "sample-app", since, now: NOW });
+  assert.equal(s.leadTime.merged, 1); // only #2 merged in the window
+  assert.equal(s.leadTime.medianMs, 100 * MIN); // from the build at 0, before the window
+  assert.equal(s.firstPass.firstPass, 0);
+  assert.equal(s.wastedAttempts.attempts, 1 + 2 + 1); // #3, #4, #5 (the resume only scored)
+  assert.equal(s.humanWait.count, 1); // the draft stop at 34 is before the window
+  // Another app's runs are left out
+  assert.equal(computeStats(ALL, { app: "other-app", since: T0, now: NOW }).runs.total, 0);
+});
+
+test("renderStats prints every KPI; parseArgs; statsMain reads a state dir and prints JSON", () => {
+  const text = renderStats(computeStats(ALL, { app: "sample-app", since: T0, now: NOW }));
+  for (const n of ["1.", "2.", "3.", "4.", "5.", "6.", "7."]) assert.match(text, new RegExp(`^${n.replace(".", "\\.")} `, "m"));
+  assert.match(text, /holdout-writer/);
+
+  const now = Date.parse("2026-03-10T00:00:00Z");
+  assert.equal(parseArgs(["sample-app"], now).since, now - 7 * DAY);
+  assert.equal(parseArgs(["sample-app", "--since", "3d"], now).since, now - 3 * DAY);
+  assert.deepEqual(parseArgs(["sample-app", "--since", "2026-03-01", "--json", "--gh", "--state-dir", "/x"], now),
+    { app: "sample-app", since: Date.parse("2026-03-01"), json: true, gh: true, stateDir: "/x" });
+  assert.throws(() => parseArgs([], now), /usage/);
+  assert.throws(() => parseArgs(["a", "--since", "someday"], now), /not a date/);
+  assert.throws(() => parseArgs(["a", "--bogus"], now), /unknown option/);
+
+  const dir = mkdtempSync(join(tmpdir(), "stats-test-"));
+  try {
+    ALL.forEach((r, i) => writeFileSync(join(dir, `r${i}.json`), JSON.stringify(r)));
+    writeFileSync(join(dir, "broken.json"), "{");
+    writeFileSync(join(dir, "flaky.jsonl"), "{}\n");
+    assert.equal(readRuns(dir).length, ALL.length);
+    let printed = "";
+    const code = statsMain("/nonexistent", ["sample-app", "--since", iso(0), "--json", "--state-dir", dir], { now: NOW, out: (s) => (printed = s) });
+    assert.equal(code, 0);
+    assert.equal(JSON.parse(printed).leadTime.merged, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ghIssueInfo: closed issues only; a failed lookup is skipped", () => {
+  const exec = (_cmd, args) => {
+    const n = args[2];
+    if (n === "1") return JSON.stringify({ state: "CLOSED", closedAt: iso(5) });
+    if (n === "2") return JSON.stringify({ state: "OPEN", closedAt: null });
+    throw new Error("offline");
+  };
+  const info = ghIssueInfo("example/app", ["1", "2", "3"], { exec });
+  assert.deepEqual([...info], [["1", { closedAt: iso(5) }]]);
+});
