@@ -33,6 +33,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
+import { diffFiles, mergeResults, planUnimplementedCheck, unimplementedCheckArgs } from "./unimplemented-check.mjs";
 import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
@@ -1608,6 +1609,7 @@ async function holdout(appName, issue) {
 
   let prompt = render("holdout.md", { specFile: target.file, ids: target.ids.join(", ") });
   let reviewed = false;
+  let lastCheck = null; // { sha, summary } of the last check run that got past the harness
   for (let attempt = 1; attempt <= app.maxAttempts; attempt++) {
     ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}`);
     mkdirSync(ctx.reportDir, { recursive: true });
@@ -1641,12 +1643,27 @@ async function holdout(appName, issue) {
 
     // 2. Run against the unimplemented app: does the test harness work?
     // Against the unimplemented app, every new test fails. With production's timeout (30 s) and retries,
-    // that takes (number of tests) × 60 s and blows the holdout time limit. We only want to see that the harness works, so keep it short
+    // that takes (number of tests) × 60 s and blows the holdout time limit. We only want to see that the harness works, so keep it short.
+    // The run mostly waits for locators to time out, so it also runs with more workers (unimplementedCheckWorkers).
+    // After the review round, only the tests the revision changed run again; the rest keep the previous results
     const withApp = {
       ...ctx, workspace: ctx.appSrc,
-      extraEnv: { ...ctx.extraEnv, HOLDOUT_ARGS: "--retries=0 --timeout=10000" },
+      extraEnv: { ...ctx.extraEnv, HOLDOUT_ARGS: unimplementedCheckArgs(app) },
     };
-    const { summary } = runHoldout(withApp, { grep: idGrep(target.ids), label: `${target.ids.length} new tests against the unimplemented app` });
+    const head = git("rev-parse", "HEAD").trim();
+    const plan = planUnimplementedCheck({
+      ids: target.ids,
+      previous: reviewed ? lastCheck : null,
+      files: reviewed && lastCheck ? diffFiles(ctx.holdout, lastCheck.sha, head) : null,
+    });
+    log(`attempt ${attempt}: check against the unimplemented app: ${plan.log}`);
+    let summary;
+    if (plan.ids.length === 0 && plan.reuse) {
+      summary = plan.reuse;
+    } else {
+      const run = runHoldout(withApp, { grep: idGrep(plan.ids), label: `${plan.ids.length} new tests against the unimplemented app` });
+      summary = plan.reuse && !run.summary.some((x) => x.id === "HARNESS") ? mergeResults(plan.reuse, run.summary, plan.ids) : run.summary;
+    }
     writeFileSync(join(ctx.reportDir, "base-run.json"), JSON.stringify(summary));
     const harness = summary.find((x) => x.id === "HARNESS");
     if (harness) {
@@ -1654,6 +1671,7 @@ async function holdout(appName, issue) {
       prompt = "Running the tests failed at the harness level, before any individual scenario passed or failed (syntax error, bad import, bad config, etc.). Check `npx playwright test --list`, review the types and imports, and fix it.";
       continue;
     }
+    lastCheck = { sha: head, summary };
 
     // 3. One review round: show the writer how each test behaved against the unimplemented app,
     // so it can tell "fails because the feature is missing" from "fails because the test is wrong".
