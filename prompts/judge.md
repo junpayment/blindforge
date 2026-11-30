@@ -31,6 +31,8 @@ For each ID:
    - `spec`: the spec itself is ambiguous, wrong, or contradicts itself or another spec, so that the test and the implementation can't both be held to it. Examples: a row says something "disappears", but no data matches. A row names one endpoint, but another spec defines a different one for that action. A row depends on a spec that isn't implemented.
    - `unsure`: you can't tell without a human. Use it rarely.
 
+A failing ID may belong to an older spec: the build also runs the tests of earlier specs whose IDs this issue's spec mentions. Always read `/impl/{{specFile}}` for those too. If a failing test belongs to an older spec but the current spec explicitly changes that criterion (e.g. a table of changes to earlier specs), the test is outdated: verdict `test`, and update it to the current spec. In `toWriter`, quote the current spec's change and name both specs.
+
 ## What you may say
 
 - To the **test writer** (`toWriter`, for `test`): only how the test differs from the spec. Quote the spec row or section. **Never describe the implementation**: no values it returns, no markup, no code.

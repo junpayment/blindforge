@@ -37,6 +37,9 @@ contractDeletionPaths:
 # What a build scores: "targeted" runs this spec's tests plus tests tagged @golden (the app's core paths).
 # "all" runs every hidden test. Either way, `blindforge regress` runs every test against main separately.
 holdoutScope: targeted
+# With "targeted", also score the tests of other specs whose IDs this spec mentions (rows it changes or builds on),
+# the same ones regressAfterMerge: "affected" adds (false: only this spec's tests plus @golden)
+# scoreReferenced: true
 # After an auto-merge and deploy, also run a regression against main. Failures go into one issue.
 # "affected": the merged spec's tests, tests it mentions, and @golden; every fullRegressEvery-th merge runs everything.
 # "full" (or true): every hidden test after every merge. false: none

@@ -204,6 +204,8 @@ The writer still never sees the implementation, and the implementer still never 
 
 A build doesn't run all the hidden tests. It runs **this spec's tests plus the golden path**: tests tagged `@golden` (put `@golden` in the test title), a handful of core journeys such as signing in and the main flow. That keeps scoring fast, and an unrelated flaky test can't block the build. Set `holdoutScope: all` to run everything instead.
 
+It also runs the tests of other specs whose IDs the spec mentions (`scoreReferenced`, on by default; the same tests `regressAfterMerge: "affected"` adds), so when a spec changes a criterion of an earlier spec, the earlier test meets it before the merge: the holdout writer updates such tests when it writes the new spec's tests, and the judge marks one it missed as an outdated test (`test`) instead of leaving it to fail in the regression after the merge.
+
 Breakage elsewhere is caught by `blindforge regress <app>`, which runs every test against the base branch. Run it after merges or on a schedule (cron, launchd, a CI job), or set `regressAfterMerge: true` to run it automatically after every auto-merge. A failing regression doesn't change the build's result; it opens (or comments on) one issue on the app repo.
 
 #### Narrowing the regression after a merge
@@ -358,6 +360,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `exceptions` | Paths that are never auto-merged. A trailing `/` means a directory. |
 | `contractDeletionPaths` | Paths where deleting lines blocks auto-merge. Pure additions are fine. |
 | `holdoutScope` | `targeted` (default): a build runs this spec's tests plus `@golden`. `all`: every test |
+| `scoreReferenced` | With `holdoutScope: targeted`, a build also runs the tests of other specs whose IDs the spec mentions, and the holdout writer updates those whose criteria the spec changes (default `true`, `false` = only this spec's tests plus `@golden`) |
 | `regressAfterMerge` | After an auto-merge and deploy, run a regression. `"affected"`: the merged spec's tests, tests the spec mentions, and `@golden`. `"full"` (or `true`): every test. `false` (default): none |
 | `fullRegressEvery` | With `regressAfterMerge: "affected"`, every this many merges run every test instead (default 5, 0 = only by hand or at the end of a queue) |
 | `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |

@@ -42,7 +42,10 @@ import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { acceptanceIds, guessSpec, withSpecLine } from "./flaky-spec.mjs";
 import { describeFailure, flakyItem, gatesFeedbackFromLog, parseGatesFailures, retryable } from "./gates-flaky.mjs";
-import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
+import {
+  affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, referencedNote, regressWorkersArg, scopeLabel,
+  scoreReferenced,
+} from "./regress-scope.mjs";
 import {
   acquireSlot, acquireSlotSync, describeHolders, HEAVY_PREFIX, heavyCount, heavyDisabled, SLOT_COMMANDS, slotCount, slotsDisabled,
 } from "./slots.mjs";
@@ -664,13 +667,27 @@ async function run(appName, issue) {
 const idGrep = (ids, { golden = false } = {}) =>
   [`(^| )(${[...new Set(ids)].join("|")}) `, ...(golden ? ["@golden"] : [])].join("|");
 
-// What a build scores: this spec's tests plus the golden path (default), or every test (holdoutScope: all).
+// The spec's text in a checkout, or "" when it isn't there
+function specTextIn(dir, file) {
+  const path = join(dir ?? "", file);
+  return dir && existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
+// What a build scores: this spec's tests, tests of other specs the spec mentions (scoreReferenced, default on;
+// the same IDs an "affected" regress adds), plus the golden path. Or every test (holdoutScope: all).
 // The full suite runs separately with `blindforge regress`
 function buildScope(ctx) {
   if (ctx.app.holdoutScope === "all") return { label: "all tests" };
+  const on = scoreReferenced(ctx.app);
+  const { ownIds, referencedIds, ids } = buildScopeIds({
+    app: ctx.app,
+    ownIds: ctx.target.ids,
+    specText: on ? specTextIn(ctx.workspace, ctx.target.file) : "",
+    knownIds: on && ctx.holdout && existsSync(ctx.holdout) ? holdoutTestIds(ctx.holdout) : new Set(),
+  });
   return {
-    grep: idGrep(ctx.target.ids, { golden: true }),
-    label: `${ctx.target.ids.length} IDs of ${ctx.target.file} + @golden`,
+    grep: idGrep(ids, { golden: true }),
+    label: scopeLabel({ file: ctx.target.file, ownIds, referencedIds }),
   };
 }
 
@@ -799,13 +816,11 @@ async function regress(appName, { affected } = {}) {
   mkdirSync(ctx.reportDir, { recursive: true });
   let scope = { label: "all tests" };
   if (affected) {
-    const specPath = join(ctx.workspace, affected.file);
-    const specText = existsSync(specPath) ? readFileSync(specPath, "utf8") : "";
+    const specText = specTextIn(ctx.workspace, affected.file);
     const { ownIds, referencedIds, ids } = affectedIds({ ownIds: affected.ids, specText, knownIds: holdoutTestIds(ctx.holdout) });
     scope = {
       grep: ids.length ? idGrep(ids, { golden: true }) : "@golden",
-      label: `affected: ${ownIds.length} IDs of ${affected.file}` +
-        `${referencedIds.length ? ` + ${referencedIds.length} referenced (${referencedIds.join(", ")})` : ""} + @golden`,
+      label: `affected: ${scopeLabel({ file: affected.file, ownIds, referencedIds })}`,
     };
   }
   const workers = regressWorkersArg(app);
@@ -1673,7 +1688,13 @@ async function holdout(appName, issue) {
   }
   log(`${target.file}: writing tests for acceptance criteria ${target.ids.join(", ")}`);
 
-  let prompt = render("holdout.md", { specFile: target.file, ids: target.ids.join(", ") });
+  // Tests of earlier specs this spec mentions: if it changes their criteria, the writer updates them in the same pass,
+  // so the build (which scores them too, scoreReferenced) doesn't meet the old expectations
+  const { referencedIds } = scoreReferenced(app)
+    ? affectedIds({ ownIds: target.ids, specText: specTextIn(ctx.appSrc, target.file), knownIds: holdoutTestIds(ctx.holdout) })
+    : { referencedIds: [] };
+  if (referencedIds.length) log(`${target.file}: mentions tests of earlier specs (${referencedIds.join(", ")}); the writer updates any whose criteria it changes`);
+  let prompt = render("holdout.md", { specFile: target.file, ids: target.ids.join(", "), referencedNote: referencedNote(referencedIds) });
   let reviewed = false;
   let lastCheck = null; // { sha, summary } of the last check run that got past the harness
   for (let attempt = 1; attempt <= app.maxAttempts; attempt++) {
