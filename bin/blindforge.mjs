@@ -40,6 +40,7 @@ import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./ju
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
+import { acceptanceIds, guessSpec, withSpecLine } from "./flaky-spec.mjs";
 import { describeFailure, flakyItem, gatesFeedbackFromLog, parseGatesFailures, retryable } from "./gates-flaky.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
 import {
@@ -174,20 +175,6 @@ function findSpec(appDir, issue, issueBody = "") {
   const { holdoutIds, gateIds } = acceptanceIds(readFileSync(join(specsDir, file), "utf8"));
   if (holdoutIds.length + gateIds.length === 0) throw new SpecNotFound(`specs/${file} has no acceptance criteria table`);
   return { file: `specs/${file}`, ids: holdoutIds, gateIds, referenced: Boolean(ref) };
-}
-
-// Pull the IDs out of the acceptance criteria table.
-// IDs in a section whose ### heading says "gates" (or ゲート) are checked by the gates (lint / tests), not by the acceptance tests (holdout).
-// The holdout only checks from the outside via a browser and HTTP, so it can't check things like code conventions
-function acceptanceIds(specText) {
-  const section = specText.split(/^## /m).find((sec) => sec.startsWith("受け入れ条件") || /^acceptance criteria/i.test(sec)) ?? "";
-  const holdoutIds = [];
-  const gateIds = [];
-  for (const part of section.split(/^### /m)) {
-    const isGate = /ゲート|\bgates?\b/i.test(part.split("\n")[0]);
-    for (const m of part.matchAll(/^\|\s*([A-Z]+\d+)\s*\|/gm)) (isGate ? gateIds : holdoutIds).push(m[1]);
-  }
-  return { holdoutIds, gateIds };
 }
 
 // IDs that already have tests in the holdout (the start of the test name). Only reads files on the host; never runs the test code
@@ -726,19 +713,29 @@ function noteFlaky(ctx, items, how, { repo = ctx.app.holdoutRepo } = {}) {
     try {
       const open = JSON.parse(sh("gh", ["issue", "list", "-R", repo, "--state", "open", "--search", `flaky ${x.id} in:title`, "--json", "title"]));
       if (open.some((i) => i.title === title || i.title.startsWith(`flaky: ${x.id} `))) continue;
-      sh("gh", ["issue", "create", "-R", repo, "--title", title, "--body", [
+      let body = [
         `blindforge has seen this test pass only on retry, or fail when repeated, ${count} times.`,
         "",
         `- File: \`${x.file ?? "?"}\``,
         `- Latest: ${how}, during \`${source}\``,
         "",
         "Fix the test so it waits for the state it checks: no fixed sleeps, no reads that don't wait, nothing measured mid-animation. If the app itself is racy, say so here, so it can be fixed in the app.",
-      ].join("\n")]);
+      ].join("\n");
+      // In the app repo the issue is something to build: name the spec, so `blindforge build` takes it as it is
+      if (repo === ctx.app.repo) body = withSpecLine(body, guessSpec(x, appSpecs(ctx.workspace)));
+      sh("gh", ["issue", "create", "-R", repo, "--title", title, "--body", body]);
       log(`flaky: opened an issue in ${repo} for ${x.id}`);
     } catch (e) {
       log(`flaky: could not open an issue for ${x.id}: ${e.message.split("\n")[0]}`);
     }
   }
+}
+
+// The app's specs as [{ file, text }], for guessSpec
+function appSpecs(appDir) {
+  const dir = join(appDir ?? "", "specs");
+  if (!appDir || !existsSync(dir)) return [];
+  return readdirSync(dir).filter(isSpecFile).map((file) => ({ file, text: readFileSync(join(dir, file), "utf8") }));
 }
 
 // After a pass: run this spec's tests a few more times without retries. Returns the IDs that failed at least once
