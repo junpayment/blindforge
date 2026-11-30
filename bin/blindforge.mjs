@@ -42,7 +42,9 @@ import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { mergeHoldoutPr, syncHoldoutBranch } from "./holdout-merge.mjs";
 import { acceptanceIds, guessSpec, withSpecLine } from "./flaky-spec.mjs";
-import { describeFailure, flakyItem, gatesFeedbackFromLog, parseGatesFailures, retryable } from "./gates-flaky.mjs";
+import {
+  describeFailure, failedTwice, flakyItem, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
+} from "./gates-flaky.mjs";
 import {
   affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, referencedNote, regressWorkersArg, scopeLabel,
   scoreReferenced,
@@ -483,25 +485,60 @@ const readGatesLog = (ctx) => {
 
 // The gates, run once more when they failed only on e2e tests, or on unit tests that timed out, in files this attempt
 // didn't change: an existing test that fails now and then (or runs slow while other builds load the machine) shouldn't
-// cost a whole attempt. One re-run per scoring; `gatesRetryUnrelated: false` turns it off
+// cost a whole attempt. One re-run per scoring; `gatesRetryUnrelated: false` turns it off.
+// A test that fails again on the re-run is a real failure (ctx.confirmedReal): no more re-runs for it in this run
 function runGatesRetryingUnrelated(ctx) {
   if (runGates(ctx)) return true;
   if (ctx.app.gatesRetryUnrelated === false) return false;
   const failures = parseGatesFailures(readGatesLog(ctx));
   if (!failures) return false;
   const changed = sh("git", ["-C", ctx.workspace, "diff", "--name-only", `origin/${ctx.app.baseBranch}...HEAD`]).split("\n").filter(Boolean);
-  if (!retryable(failures, changed)) return false;
+  const decision = retryDecision(failures, changed, ctx.confirmedReal);
+  if (decision.why) log(decision.why);
+  if (!decision.retry) return false;
   const failed = [...failures.e2e, ...failures.unit];
   const names = failed.map(describeFailure).join(", ");
   log(`gates: only tests in files this attempt didn't change failed (e2e, or unit tests that timed out: ${names}). Running the gates once more`);
   copyFileSync(join(ctx.reportDir, "gates.log"), join(ctx.reportDir, "gates-first.log"));
   if (!runGates(ctx)) {
-    log("gates: failed again on the re-run");
+    const twice = failedTwice(failures, parseGatesFailures(readGatesLog(ctx)));
+    log(`gates: failed again on the re-run${twice.length ? `; not flaky, so not re-run again in this run: ${twice.join(", ")}` : ""}`);
+    if (twice.length && ctx.confirmedReal) {
+      for (const key of twice) ctx.confirmedReal.set(key, { attempt: ctx.attempt ?? 1, earlier: false });
+      saveConfirmedReal(ctx);
+    }
     return false;
   }
   log(`gates: passed on the re-run, so the failure counts as flaky, not against the attempt (${names})`);
   noteFlaky(ctx, failed.map(flakyItem), "failed in the gates, passed on a re-run; the attempt did not touch the file", { repo: ctx.app.repo });
   return true;
+}
+
+// The tests of an issue that failed again on a re-run of the gates, kept across `resume` of the issue:
+// state/gates-real/<app>-issue-<n>.json. A new build of the issue starts without them
+const confirmedRealFile = (ctx) => join(STATE_DIR, "gates-real", `${ctx.app.name}-issue-${ctx.issue}.json`);
+
+function loadConfirmedReal(ctx, { carryOver }) {
+  if (typeof ctx.issue !== "number") return new Map();
+  if (!carryOver) {
+    rmSync(confirmedRealFile(ctx), { force: true });
+    return new Map();
+  }
+  let text = "";
+  try { text = readFileSync(confirmedRealFile(ctx), "utf8"); } catch { /* none yet */ }
+  const map = parseConfirmedReal(text);
+  if (map.size) log(`gates: from an earlier run, these tests failed again on a re-run, so they won't be re-run: ${[...map.keys()].join(", ")}`);
+  return map;
+}
+
+function saveConfirmedReal(ctx) {
+  if (typeof ctx.issue !== "number") return;
+  try {
+    mkdirSync(dirname(confirmedRealFile(ctx)), { recursive: true });
+    writeFileSync(confirmedRealFile(ctx), serializeConfirmedReal(ctx.confirmedReal));
+  } catch (e) {
+    log(`gates: could not save the tests that failed on a re-run (${e.message.split("\n")[0]}). Carrying on`);
+  }
 }
 
 // Every holdout run (scoring, the repeat check, the check against the unimplemented app, regress) holds a heavy slot
@@ -910,7 +947,7 @@ function score(ctx, opts) {
 
 function scoreNow(ctx, { skipGates = false } = {}) {
   if (!skipGates && !runGatesRetryingUnrelated(ctx)) {
-    return { gates: false, passed: false, empty: false, ids: [], failures: gatesFeedbackFromLog(readGatesLog(ctx)) };
+    return { gates: false, passed: false, empty: false, ids: [], failures: gatesFeedbackFromLog(readGatesLog(ctx), 10, { confirmedReal: ctx.confirmedReal }) };
   }
   const { passed, empty, summary } = runHoldout(ctx, buildScope(ctx));
   writeFileSync(join(ctx.reportDir, "holdout-result.json"), JSON.stringify(summary));
@@ -1119,7 +1156,10 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
   const extraAttempts = extraAttemptsSetting(app);
   let limit = app.maxAttempts; // grows by one each time a still-improving run gets another attempt (bin/extend-attempts.mjs)
   let attempt = 0;
+  // Tests that failed again on a re-run of the gates: kept for the rest of the run, and across `resume`
+  ctx.confirmedReal = loadConfirmedReal(ctx, { carryOver: scoreFirst });
   for (attempt = 1; attempt <= limit; attempt++) {
+    ctx.attempt = attempt;
     ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}`);
     mkdirSync(ctx.reportDir, { recursive: true });
 

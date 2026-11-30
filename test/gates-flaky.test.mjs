@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  allUnrelated, flakyItem, gatesFeedback, gatesFeedbackFromLog, parseGatesFailures, parsePlaywrightFailures, parseTestLine,
-  parseUnitFailures, retryable, stripAnsi,
+  allUnrelated, failedTwice, flakyItem, gatesFeedback, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures,
+  parsePlaywrightFailures, parseTestLine, parseUnitFailures, retryable, retryDecision, serializeConfirmedReal, stripAnsi, testKey,
 } from "../bin/gates-flaky.mjs";
 
 const red = (s) => `\x1b[31m${s}\x1b[39m`;
@@ -269,4 +269,62 @@ test("gatesFeedback caps e2e and unit tests at 10 in all", () => {
   const text = gatesFeedback({ e2e, unit });
   assert.equal(text.split("\n").filter((l) => /^- (e2e|t\d)/.test(l)).length, 10);
   assert.match(text, /- t2\.test\.ts › u 2\n- …and 3 more$/);
+});
+
+// Tests that failed again on a re-run
+
+test("testKey: file › title for e2e, dir/file › title for unit", () => {
+  assert.equal(testKey(parsePlaywrightFailures(oneFailure)[0]), "e2e/profile.spec.ts › saves the display name");
+  assert.equal(testKey(parseUnitFailures(vitestTimeout)[0]), "apps/web/test/lint.test.ts › lint: rules › rejects rgb()");
+});
+
+test("failedTwice: the tests that failed in both runs of the gates", () => {
+  const first = parseGatesFailures(`${vitestTimeout}\n${oneFailure}`);
+  assert.deepEqual(failedTwice(first, parseGatesFailures(oneFailure)), ["e2e/profile.spec.ts › saves the display name"]);
+  assert.equal(failedTwice(first, first).length, 2);
+  // the re-run failed on something that can't be read (lint), or on other tests
+  assert.deepEqual(failedTwice(first, null), []);
+  assert.deepEqual(failedTwice(first, { e2e: [{ file: "e2e/other.spec.ts", line: 1, title: "x" }], unit: [] }), []);
+});
+
+test("retryDecision: re-runs unrelated failures, but not one that already failed on a re-run", () => {
+  const failures = parseGatesFailures(oneFailure);
+  assert.deepEqual(retryDecision(failures, ["src/app.ts"]), { retry: true, known: [] });
+  const confirmed = new Map([["e2e/profile.spec.ts › saves the display name", { attempt: 2, earlier: false }]]);
+  const d = retryDecision(failures, ["src/app.ts"], confirmed);
+  assert.equal(d.retry, false);
+  assert.deepEqual(d.known, [{ key: "e2e/profile.spec.ts › saves the display name", attempt: 2, earlier: false }]);
+  assert.equal(d.why, "gates: not re-running: e2e/profile.spec.ts › saves the display name already failed on a re-run in attempt 2");
+  // one known test among others is enough not to re-run
+  assert.equal(retryDecision(parseGatesFailures(`${vitestTimeout}\n${oneFailure}`), ["src/app.ts"], confirmed).retry, false);
+  // a different test still gets its re-run
+  const other = new Map([["e2e/other.spec.ts › x", { attempt: 1, earlier: false }]]);
+  assert.deepEqual(retryDecision(failures, ["src/app.ts"], other), { retry: true, known: [] });
+  // not retryable anyway: no log line
+  assert.deepEqual(retryDecision(failures, ["e2e/profile.spec.ts"], confirmed), { retry: false, known: [] });
+  assert.deepEqual(retryDecision(null, [], confirmed), { retry: false, known: [] });
+});
+
+test("retryDecision: says when the test failed on a re-run in an earlier run of the issue", () => {
+  const confirmed = new Map([["apps/web/test/lint.test.ts › lint: rules › rejects rgb()", { attempt: 3, earlier: true }]]);
+  assert.match(retryDecision(parseGatesFailures(vitestTimeout), [], confirmed).why, /already failed on a re-run in attempt 3 of an earlier run$/);
+});
+
+test("gatesFeedback flags the tests that failed again on a re-run as real failures", () => {
+  const confirmed = new Map([["e2e/profile.spec.ts › saves the display name", { attempt: 1, earlier: false }]]);
+  const text = gatesFeedbackFromLog(`${vitestTimeout}\n${oneFailure}`, 10, { confirmedReal: confirmed });
+  assert.match(text, /These tests failed again on a re-run, so they are not flaky: your change broke them, even though you didn't touch their files/);
+  assert.match(text, /don't change or skip the tests:\n- e2e\/profile\.spec\.ts:54 › saves the display name$/);
+  // no such sentence without confirmed tests, or when none of them failed this time
+  assert.doesNotMatch(gatesFeedbackFromLog(oneFailure), /not flaky/);
+  assert.doesNotMatch(gatesFeedbackFromLog(vitestTimeout, 10, { confirmedReal: confirmed }), /not flaky/);
+});
+
+test("confirmedReal survives a resume as JSON, marked as from an earlier run", () => {
+  const map = new Map([["e2e/a.spec.ts › adds", { attempt: 2, earlier: false }]]);
+  assert.deepEqual([...parseConfirmedReal(serializeConfirmedReal(map))], [["e2e/a.spec.ts › adds", { attempt: 2, earlier: true }]]);
+  assert.equal(parseConfirmedReal("").size, 0);
+  assert.equal(parseConfirmedReal("{not json").size, 0);
+  assert.equal(parseConfirmedReal(JSON.stringify({ version: 2, tests: { a: { attempt: 1 } } })).size, 0);
+  assert.equal(parseConfirmedReal(JSON.stringify({ version: 1, tests: { a: { attempt: "x" } } })).size, 0);
 });
