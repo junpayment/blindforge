@@ -271,7 +271,7 @@ function prepareCaches() {
 // watch: check that Docker answers first, and cut the command off when its output (and the files listed, if an array)
 // stop growing for stallMinutes. The result then has `stalled` set to those minutes
 let watchSeq = 0;
-function compose(ctx, args, { capture = false, stdio, timeoutMin, watch } = {}) {
+function compose(ctx, args, { capture = false, stdio, timeoutMin, watch, keepUp = false } = {}) {
   if (watch) {
     const down = checkDocker({ image: cachesReady ? "blindforge-agent" : undefined });
     if (down) throw new InfraError(down);
@@ -312,6 +312,8 @@ function compose(ctx, args, { capture = false, stdio, timeoutMin, watch } = {}) 
   // down sometimes keeps the network in projects whose services all have profiles, so remove it directly by name.
   // If it's in use this just fails (networks of other commands running in parallel are not removed)
   if (args.includes("run") || args.includes("down")) {
+    // keepUp: the caller still needs the project's other containers (their logs) and takes it down itself
+    if (keepUp) return res;
     if (args.includes("run")) spawnSync("docker", [...base, "down", "--remove-orphans"], { env, stdio: "ignore", timeout: 120_000 });
     spawnSync("docker", ["network", "rm", `${ctx.project}_default`], { stdio: "ignore", timeout: 60_000 });
   }
@@ -430,26 +432,33 @@ function runHoldout(ctx, { grep, args, label } = {}) {
     log(`holdout: acceptance tests${label ? ` (${label})` : ""}`);
     rmSync(report, { force: true });
     rmSync(progress, { force: true });
-    let res;
+    // Start the app and wait until it is healthy, then run the tests as a one-off container next to it.
+    // `up --abort-on-container-exit` follows Docker's events for the whole run, and an older compose quits with
+    // "No such container" when a container it looks up was removed meanwhile; with builds running in parallel,
+    // their `run --rm` containers come and go all the time, so a long run was cut off part way with no report
+    let appUp, res;
     try {
-      res = compose(ctx, ["--profile", "holdout", "up", "--build", "--abort-on-container-exit", "--exit-code-from", "holdout"], {
-        capture: true, timeoutMin: holdoutMinutes(ctx), watch: [progress, report],
-      });
+      appUp = compose(ctx, ["--profile", "holdout", "up", "-d", "--build", "--wait", "app"], { capture: true, timeoutMin: 20 });
+      if (appUp.status === 0) {
+        res = compose(ctx, ["--profile", "holdout", "run", "--rm", "-T", "holdout"], {
+          capture: true, timeoutMin: holdoutMinutes(ctx), watch: [progress, report], keepUp: true,
+        });
+      }
     } finally {
       const logs = compose(ctx, ["--profile", "holdout", "logs", "--no-color", "--no-log-prefix", "app"], { capture: true });
       writeFileSync(join(ctx.reportDir, "app.log"), logs.stdout ?? "");
       // Keep what's needed to tell why a run produced no report: the test runner's own output, each container's exit
       // code and whether it was killed for memory, and compose's output. All of it is gone after down
-      const runner = compose(ctx, ["--profile", "holdout", "logs", "--no-color", "--no-log-prefix", "holdout"], { capture: true });
-      writeFileSync(join(ctx.reportDir, "holdout.log"), runner.stdout ?? "");
+      writeFileSync(join(ctx.reportDir, "holdout.log"), `${res?.stdout ?? ""}${res?.stderr ?? ""}`);
       const ps = compose(ctx, ["--profile", "holdout", "ps", "-a", "-q"], { capture: true });
       const ids = (ps.stdout ?? "").split("\n").filter(Boolean);
       const states = ids.length
         ? spawnSync("docker", ["inspect", "--format", "{{.Name}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", ...ids], { encoding: "utf8", timeout: 60_000 }).stdout ?? ""
         : "";
+      const status = (r) => (r ? `exit ${r.status ?? "-"} signal ${r.signal ?? "-"} error ${r.error?.code ?? "-"}` : "not run");
       writeFileSync(join(ctx.reportDir, "compose.log"),
-        `exit: ${res?.status ?? "-"} signal: ${res?.signal ?? "-"} error: ${res?.error?.code ?? "-"}\n` +
-        `containers:\n${states}\n--- stdout ---\n${res?.stdout ?? ""}\n--- stderr ---\n${res?.stderr ?? ""}`);
+        `app (up --wait): ${status(appUp)}\ntests (run): ${status(res)}\n` +
+        `containers:\n${states}\n--- app up stdout ---\n${appUp?.stdout ?? ""}\n--- app up stderr ---\n${appUp?.stderr ?? ""}`);
       compose(ctx, ["--profile", "holdout", "down"], { capture: true });
     }
     // When a run is cut off by the timeout, the redirect target report.json is left empty.
@@ -461,13 +470,14 @@ function runHoldout(ctx, { grep, args, label } = {}) {
       // Stop the loop, but don't auto-merge; send it to a human instead (holdoutEmpty in finish)
       return { passed: summary.every((x) => x.status === "passed"), empty: summary.length === 0, summary };
     }
-    const why = stopped(res) ? stopReason(res, holdoutMinutes(ctx))
+    const why = !res ? (stopped(appUp) ? `the app did not start: ${stopReason(appUp, 20)}` : "the app did not start (e.g. dependency install failed)")
+      : stopped(res) ? stopReason(res, holdoutMinutes(ctx))
       : res.status === 97 ? "holdout dependency install failed"
-      : "the app did not start (e.g. dependency install failed)";
+      : `the test run ended without a report (exit ${res.status ?? res.signal})`;
     log(`Could not run the holdout: ${why} (infrastructure).${i === 1 ? " Retrying" : ""}`);
-    if (i === 1) awaitDocker(res);
+    if (i === 1) awaitDocker(res ?? appUp);
   }
-  throw new InfraError(`Could not run the holdout twice. Logs: ${ctx.reportDir}/compose.log (exit codes, memory kills), holdout.log, app.log`);
+  throw new InfraError(`Could not run the holdout twice. Logs: ${ctx.reportDir}/compose.log (exit codes, memory kills), holdout.log (test runner), app.log`);
 }
 
 function exceptionHits(ctx) {
