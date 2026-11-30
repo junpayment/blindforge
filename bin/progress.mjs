@@ -48,7 +48,7 @@ export function classify(message) {
   if ((x = m.match(/^attempt (\d+): passed/))) return { stage: "attempt", attempt: +x[1], result: "passed" };
   if ((x = m.match(/^attempt (\d+): (failed|still failing) — (.*)$/))) return { stage: "attempt", attempt: +x[1], ...failure(x[3]) };
   if ((x = m.match(/^Failing after merging the new main — (.*)$/))) return { stage: "attempt", ...failure(x[1]) };
-  if (/^judge: .* failed in two attempts in a row/.test(m) || /^attempt judge:/.test(m)) return { stage: "judge" };
+  if (/^judge: .* Asking the judge/.test(m) || /^attempt judge:/.test(m)) return { stage: "judge" };
   if ((x = m.match(/^judge: test (.+) \/ implementation (.+) \/ spec (.+) \/ unsure (.+)$/))) {
     return { stage: "judge", verdict: { test: idList(x[1]), implementation: idList(x[2]), spec: idList(x[3]), unsure: idList(x[4]) } };
   }
@@ -146,7 +146,7 @@ export function timeline(run, now = Date.now()) {
       }
       else if (x.holdoutMerged && judges.length) judges.at(-1).testsFixed = true;
       else if (!judges.length || judges.at(-1).verdict) {
-        if (/failed in two attempts in a row/.test(firstLine(e.msg))) judges.push({ start: t, verdict: null, testsFixed: false });
+        if (/^judge: .* Asking the judge/.test(firstLine(e.msg))) judges.push({ start: t, verdict: null, testsFixed: false });
       }
     } else if (seg.stage === "regress" && x.result) {
       seg.result = x.result;
