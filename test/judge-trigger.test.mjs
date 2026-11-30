@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_JUDGE_AFTER, DEFAULT_JUDGE_MAX_IDS, decideJudge, judgeSettings } from "../bin/judge-trigger.mjs";
+import {
+  DEFAULT_JUDGE_AFTER, DEFAULT_JUDGE_MAX_CALLS, DEFAULT_JUDGE_MAX_IDS, allowJudgeCall, decideJudge, judgeCallNames, judgeSettings,
+} from "../bin/judge-trigger.mjs";
 
 const held = (...ids) => ({ gates: true, ids });
 const gatesFailed = { gates: false, ids: [] };
@@ -8,11 +10,11 @@ const flaky = (...ids) => ({ gates: true, ids, intermittent: true });
 const many = (n, prefix = "A") => Array.from({ length: n }, (_, i) => `${prefix}${i + 1}`);
 
 test("judgeSettings: defaults, and bad values fall back to them", () => {
-  assert.deepEqual(judgeSettings({}), { judgeAfter: DEFAULT_JUDGE_AFTER, judgeMaxIds: DEFAULT_JUDGE_MAX_IDS });
-  assert.deepEqual(judgeSettings(undefined), { judgeAfter: 1, judgeMaxIds: 12 });
-  assert.deepEqual(judgeSettings({ judgeAfter: 2, judgeMaxIds: 0 }), { judgeAfter: 2, judgeMaxIds: 0 });
-  assert.deepEqual(judgeSettings({ judgeAfter: 0, judgeMaxIds: -1 }), { judgeAfter: 1, judgeMaxIds: 12 });
-  assert.deepEqual(judgeSettings({ judgeAfter: "2", judgeMaxIds: 1.5 }), { judgeAfter: 1, judgeMaxIds: 12 });
+  assert.deepEqual(judgeSettings({}), { judgeAfter: DEFAULT_JUDGE_AFTER, judgeMaxIds: DEFAULT_JUDGE_MAX_IDS, judgeMaxCalls: DEFAULT_JUDGE_MAX_CALLS });
+  assert.deepEqual(judgeSettings(undefined), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3 });
+  assert.deepEqual(judgeSettings({ judgeAfter: 2, judgeMaxIds: 0, judgeMaxCalls: 1 }), { judgeAfter: 2, judgeMaxIds: 0, judgeMaxCalls: 1 });
+  assert.deepEqual(judgeSettings({ judgeAfter: 0, judgeMaxIds: -1, judgeMaxCalls: 0 }), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3 });
+  assert.deepEqual(judgeSettings({ judgeAfter: "2", judgeMaxIds: 1.5, judgeMaxCalls: "5" }), { judgeAfter: 1, judgeMaxIds: 12, judgeMaxCalls: 3 });
 });
 
 test("judgeAfter 1: judges the holdout failures of the first failing attempt", () => {
@@ -127,4 +129,83 @@ test("acceptance tests failed, then the gates failed twice in a row: judge those
   // Never scored: nothing to judge
   assert.deepEqual(decideJudge([gatesFailed, gatesFailed]).ids, []);
   assert.deepEqual(decideJudge([held("HARNESS"), gatesFailed, gatesFailed]).ids, []);
+});
+
+test("judgeCallNames: the first call keeps the old names, later calls get their own", () => {
+  assert.deepEqual(judgeCallNames(7, 1), { dir: "judge", branch: "holdout/judge-issue-7", repairBranch: "holdout/judge-issue-7-repair" });
+  assert.deepEqual(judgeCallNames(7, 2), { dir: "judge-2", branch: "holdout/judge-issue-7-2", repairBranch: "holdout/judge-issue-7-2-repair" });
+  const names = [1, 2, 3].map((n) => judgeCallNames(7, n));
+  for (const k of ["dir", "branch", "repairBranch"]) assert.equal(new Set(names.map((x) => x[k])).size, 3);
+});
+
+const call = (attempt, ids, implementation = [], extra = {}) => ({ attempt, ids, from: attempt - 1, gatesBroke: false, implementation, ...extra });
+
+test("allowJudgeCall: nothing to judge, nothing to say", () => {
+  assert.deepEqual(allowJudgeCall({ ids: [] }, { attempt: 1 }), { ask: false, skipped: null });
+  assert.deepEqual(allowJudgeCall(null, { attempt: 1 }), { ask: false, skipped: null });
+  assert.deepEqual(allowJudgeCall({ ids: ["A1"] }, { attempt: 1 }), { ask: true, skipped: null });
+});
+
+test("allowJudgeCall: up to judgeMaxCalls per run (1 = the old once per run)", () => {
+  const d = { ids: ["B2"] };
+  assert.equal(allowJudgeCall(d, { attempt: 2, calls: [call(1, ["A1"])] }).ask, true);
+  const once = allowJudgeCall(d, { attempt: 2, calls: [call(1, ["A1"])], judgeMaxCalls: 1 });
+  assert.equal(once.ask, false);
+  assert.match(once.skipped, /already asked 1 time in this run \(judgeMaxCalls 1\)/);
+  const three = [call(1, ["A1"]), call(2, ["B2"]), call(3, ["C3"])];
+  assert.match(allowJudgeCall({ ids: ["D4"] }, { attempt: 4, calls: three }).skipped, /already asked 3 times in this run \(judgeMaxCalls 3\)/);
+  assert.equal(allowJudgeCall({ ids: ["D4"] }, { attempt: 4, calls: three, judgeMaxCalls: 4 }).ask, true);
+});
+
+test("allowJudgeCall: the same failures it blamed on the implementation wait for the old two-in-a-row rule", () => {
+  const calls = [call(1, ["A1", "B2"], ["A1", "B2"])];
+  // The next attempt fails the same set (or part of it): the answer would be the same
+  const same = allowJudgeCall({ ids: ["A1", "B2"] }, { attempt: 2, calls });
+  assert.equal(same.ask, false);
+  assert.match(same.skipped, /A1, B2 already judged as implementation after attempt 1; asking again once they fail 2 attempts after that/);
+  assert.equal(allowJudgeCall({ ids: ["A1"] }, { attempt: 2, calls }).ask, false);
+  // Two attempts after the verdict, the hints had their chance: ask again
+  assert.equal(allowJudgeCall({ ids: ["A1", "B2"] }, { attempt: 3, calls }).ask, true);
+  // judgeAfter 3: three attempts after
+  assert.equal(allowJudgeCall({ ids: ["A1"] }, { attempt: 3, calls, judgeAfter: 3 }).ask, false);
+  assert.equal(allowJudgeCall({ ids: ["A1"] }, { attempt: 4, calls, judgeAfter: 3 }).ask, true);
+  // A new failure among them: ask
+  assert.equal(allowJudgeCall({ ids: ["A1", "C3"] }, { attempt: 2, calls }).ask, true);
+  // Only IDs blamed on the implementation count: a test verdict (the tests were fixed) or no verdict doesn't
+  assert.equal(allowJudgeCall({ ids: ["A1"] }, { attempt: 2, calls: [call(1, ["A1"], [])] }).ask, true);
+  assert.equal(allowJudgeCall({ ids: ["A1", "B2"] }, { attempt: 2, calls: [call(1, ["A1", "B2"], ["A1"])] }).ask, true);
+  // The latest implementation verdict counts
+  const twice = [call(1, ["A1"], ["A1"]), call(3, ["A1"], ["A1"])];
+  assert.equal(allowJudgeCall({ ids: ["A1"] }, { attempt: 4, calls: twice }).ask, false);
+  assert.match(allowJudgeCall({ ids: ["A1"] }, { attempt: 4, calls: twice }).skipped, /after attempt 3/);
+});
+
+test("allowJudgeCall: the same failures after the gates broke are judged once", () => {
+  const d = { ids: ["A1"], from: 0, gatesBroke: true };
+  assert.equal(allowJudgeCall(d, { attempt: 3, calls: [] }).ask, true);
+  // An earlier early judge of the same failures (implementation, two attempts ago) doesn't stop it: the gates log is new
+  assert.equal(allowJudgeCall(d, { attempt: 3, calls: [call(1, ["A1"], ["A1"])] }).ask, true);
+  const broke = [call(3, ["A1"], [], { from: 0, gatesBroke: true })];
+  assert.match(allowJudgeCall(d, { attempt: 4, calls: broke }).skipped, /already asked about these failures after the gates broke/);
+  assert.equal(allowJudgeCall({ ...d, from: 4 }, { attempt: 7, calls: broke }).ask, true);
+});
+
+test("decideJudge + allowJudgeCall over a run: a wrong test, then the implementation, then again", () => {
+  const history = [];
+  const calls = [];
+  const step = (entry, verdictImpl) => {
+    history.push({ ...entry, attempt: history.length + 1 });
+    const d = decideJudge(history);
+    const a = allowJudgeCall(d, { calls, attempt: history.length });
+    if (a.ask) calls.push({ attempt: history.length, ids: d.ids, from: d.from, gatesBroke: d.gatesBroke, implementation: verdictImpl(d.ids) });
+    return a.ask;
+  };
+  assert.equal(step(held("A1", "B2"), () => ["B2"]), true); // A1: test (fixed), B2: implementation
+  assert.equal(step(held("B2"), () => ["B2"]), false); // the same answer again: skipped
+  assert.equal(step(held("B2", "C3"), () => ["B2", "C3"]), true); // C3 is new
+  assert.equal(step(held("B2", "C3"), () => []), false); // the same answer again
+  assert.equal(step(held("B2", "C3"), () => []), true); // two attempts later: ask again
+  assert.equal(step(held("D4"), () => []), false); // judgeMaxCalls (3) used up
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((c) => c.attempt), [1, 3, 5]);
 });

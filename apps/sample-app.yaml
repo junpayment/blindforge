@@ -41,6 +41,9 @@ regressAfterMerge: false
 # or only once the same tests fail in this many attempts in a row. Skip the early judge above judgeMaxIds failures
 # judgeAfter: 1
 # judgeMaxIds: 12
+# Ask the judge at most this many times per run (1: once per run). Failures it blamed on the implementation
+# wait max(2, judgeAfter) attempts before they're judged again
+# judgeMaxCalls: 3
 # After a pass, run this spec's tests this many more times without retries (0 turns it off)
 repeatCheck: 3
 # When the gates fail only on e2e tests in files the attempt didn't change, run the gates once more (false turns it off)

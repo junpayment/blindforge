@@ -33,7 +33,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
-import { decideJudge, judgeSettings } from "./judge-trigger.mjs";
+import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
@@ -1007,6 +1007,8 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
   let prompt = firstPrompt;
   let failures = "";
   const history = []; // { attempt, gates, ids } per attempt, for the judge
+  const judgeCalls = []; // { attempt, ids, from, gatesBroke, implementation } per judge call in this run
+  const settings = judgeSettings(app);
   for (let attempt = 1; attempt <= app.maxAttempts; attempt++) {
     ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}`);
     mkdirSync(ctx.reportDir, { recursive: true });
@@ -1036,20 +1038,26 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
     log(`attempt ${attempt}: failed — ${failures}`);
     history.push({ attempt, gates: result.gates, ids: result.ids, intermittent: result.intermittent === true, reportDir: ctx.reportDir });
 
-    // Holdout failures: ask the judge, once per run, whether the test, the implementation or the spec is wrong.
-    // By default right after the first failing attempt (judgeAfter), and also when acceptance tests failed and then
-    // the gates failed twice in a row (bin/judge-trigger.mjs)
+    // Holdout failures: ask the judge whether the test, the implementation or the spec is wrong, up to judgeMaxCalls
+    // times per run. By default right after the first failing attempt (judgeAfter), and also when acceptance tests
+    // failed and then the gates failed twice in a row. Not again about failures it already blamed on the
+    // implementation until they kept failing (bin/judge-trigger.mjs). Also after the last attempt: a test or spec
+    // verdict can still unblock the run there
     let hints = "";
     // A resumed draft already failed repeatedly before, so its first re-score counts as a repeat
     const resumedRepeat = scoreFirst && attempt === 1 && result.gates;
-    const decision = ctx.judged ? null : decideJudge(history, { ...judgeSettings(app), resumedRepeat });
-    if (decision?.skipped) log(`judge: not asking after attempt ${attempt}: ${decision.skipped}`);
-    if (decision && decision.ids.length > 0) {
-      ctx.judged = true;
+    const decision = decideJudge(history, { ...settings, resumedRepeat });
+    const allowed = allowJudgeCall(decision, { ...settings, calls: judgeCalls, attempt });
+    const skipped = decision.skipped ?? allowed.skipped;
+    if (skipped) log(`judge: not asking after attempt ${attempt}: ${skipped}`);
+    if (allowed.ask) {
+      const call = { attempt, ids: decision.ids, from: decision.from, gatesBroke: decision.gatesBroke, implementation: [] };
+      judgeCalls.push(call);
       const judgeFrom = decision.gatesBroke
         ? { reportDir: history[decision.from].reportDir, gatesLog: join(ctx.reportDir, "gates.log") }
         : { reportDir: ctx.reportDir };
-      const outcome = adjudicate(ctx, decision.ids, history, { ...judgeFrom, why: decision.why });
+      const outcome = adjudicate(ctx, decision.ids, history, { ...judgeFrom, why: decision.why, n: judgeCalls.length });
+      call.implementation = outcome.implementation ?? [];
       if (outcome.stop) return outcome.code;
       if (outcome.rescore) {
         ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}-rescore`);
@@ -1060,7 +1068,7 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
         // Only the tests changed, so a test that passed before and fails now was broken by the test fix.
         // That goes back to the test writer, never to the implementer (who could never fix it)
         const broken = result.ids.filter((id) => id !== "HARNESS" && !before.has(id));
-        if (broken.length > 0 && repairTestRegression(ctx, broken)) {
+        if (broken.length > 0 && repairTestRegression(ctx, broken, judgeCalls.length)) {
           ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}-rescore-2`);
           mkdirSync(ctx.reportDir, { recursive: true });
           log(`attempt ${attempt}: re-scoring again after repairing the tests`);
@@ -1074,7 +1082,8 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
         }
         failures = result.failures;
         log(`attempt ${attempt}: still failing — ${failures}`);
-        history[history.length - 1] = { attempt, gates: true, ids: result.ids };
+        // With the re-score's report, which a later judge call may read
+        history[history.length - 1] = { attempt, gates: true, ids: result.ids, intermittent: result.intermittent === true, reportDir: ctx.reportDir };
       }
       hints = outcome.hints;
     }
@@ -1106,13 +1115,14 @@ function mergeHoldoutBranch(ctx, wctx, title, body) {
 // The judge: the only role that sees both the implementation and the hidden tests.
 // It decides test / implementation / spec / unsure per ID. blindforge passes on only spec-grounded messages:
 // test findings to the test writer, implementation findings to the implementer, spec problems to a human (spec PR).
-function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, why = "failed" } = {}) {
-  const dir = join(ctx.reportRoot, "judge");
+// n: the judge call's number in this run. Each call works in its own fresh dir (judgeCallNames)
+function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, why = "failed", n = 1 } = {}) {
+  const dir = join(ctx.reportRoot, judgeCallNames(ctx.issue, n).dir);
+  rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   copyFileSync(join(reportDir, "report.json"), join(dir, "report.json"));
   // When the gates broke after these tests failed, show the judge the latest gates log too
   if (gatesLog && existsSync(gatesLog)) copyFileSync(gatesLog, join(dir, "gates.log"));
-  else rmSync(join(dir, "gates.log"), { force: true });
   writeFileSync(join(dir, "history.md"), history
     .map((h) => `- attempt ${h.attempt}: ${h.gates ? `failed ${h.ids.join(", ") || "(none)"}` : "gates failed"}`).join("\n"));
   log(`judge: ${ids.join(", ")} ${why}. Asking the judge whether the test, the implementation or the spec is wrong`);
@@ -1136,7 +1146,7 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
 
   // Test findings are spec-grounded on their own, so apply them even when the run stops for a spec problem
   if (specs.length > 0) {
-    if (tests.length > 0) fixTestsFromJudge(ctx, tests, dir);
+    if (tests.length > 0) fixTestsFromJudge(ctx, tests, dir, n);
     return { stop: true, code: proposeSpecChange(ctx, specs, dir) };
   }
   if (unsure.length > 0) {
@@ -1155,16 +1165,16 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
     log(`judge: waiting for a human: ${url}`);
     return { stop: true, code: 1 };
   }
-  const rescore = tests.length > 0 && fixTestsFromJudge(ctx, tests, dir);
+  const rescore = tests.length > 0 && fixTestsFromJudge(ctx, tests, dir, n);
   const hints = impls.length > 0
     ? ["", "A review against the spec found these requirements still unmet:", ...impls.map((x) => `- ${x.toImplementer}`), ""].join("\n")
     : "";
-  return { rescore, hints };
+  return { rescore, hints, implementation: impls.map((x) => x.id) };
 }
 
 // Test findings go to the test writer, who still can't see the implementation. It fixes the tests against the spec
-function fixTestsFromJudge(ctx, items, dir) {
-  const branch = `holdout/judge-issue-${ctx.issue}`;
+function fixTestsFromJudge(ctx, items, dir, n = 1) {
+  const { branch } = judgeCallNames(ctx.issue, n);
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch]);
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(dir, "writer"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
@@ -1191,12 +1201,12 @@ function fixTestsFromJudge(ctx, items, dir) {
 }
 
 // A test fix broke tests that used to pass. Show the writer their errors (its own tests, so it may see them) and let it repair them
-function repairTestRegression(ctx, ids) {
+function repairTestRegression(ctx, ids, n = 1) {
   log(`judge: the test fix broke ${ids.join(", ")}, which passed before. Sending them back to the test writer`);
   const review = baseRunReview(join(ctx.reportDir, "report.json"), ids);
-  const branch = `holdout/judge-issue-${ctx.issue}-repair`;
+  const { dir, repairBranch: branch } = judgeCallNames(ctx.issue, n);
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch]);
-  const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(ctx.reportRoot, "judge", "repair"), branch };
+  const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(ctx.reportRoot, dir, "repair"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   const findings = [
     "Your last change made these tests fail. They passed before it, and the app didn't change in between, so the change itself broke them",

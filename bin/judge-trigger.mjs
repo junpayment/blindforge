@@ -7,18 +7,61 @@
 // Not judged early: attempts that failed the gates (no holdout ran), a run without a usable report (HARNESS),
 // failures seen only when the tests were repeated (intermittent), and more than `judgeMaxIds` failures at once
 // (the implementation is usually just incomplete). The two-in-a-row rule still applies to those.
+//
+// The judge can be asked up to `judgeMaxCalls` times per run (allowJudgeCall). It isn't asked again about failures
+// it already answered "implementation" for until they failed in `max(2, judgeAfter)` more attempts (the old
+// two-in-a-row rule), nor twice about the same failures after the gates broke. After the last attempt it is still
+// asked: a test verdict fixes the tests and re-scores (which can pass), a spec verdict opens a spec PR. Only an
+// implementation-only verdict there is wasted, and that can't be known before asking.
 
 export const DEFAULT_JUDGE_AFTER = 1;
 export const DEFAULT_JUDGE_MAX_IDS = 12;
+export const DEFAULT_JUDGE_MAX_CALLS = 3;
 
 const wholeAtLeast = (v, min) => Number.isInteger(v) && v >= min;
 
-// The app's settings. judgeMaxIds 0 = no limit
+// The app's settings. judgeMaxIds 0 = no limit. judgeMaxCalls 1 = once per run (the old behaviour)
 export function judgeSettings(app) {
   return {
     judgeAfter: wholeAtLeast(app?.judgeAfter, 1) ? app.judgeAfter : DEFAULT_JUDGE_AFTER,
     judgeMaxIds: wholeAtLeast(app?.judgeMaxIds, 0) ? app.judgeMaxIds : DEFAULT_JUDGE_MAX_IDS,
+    judgeMaxCalls: wholeAtLeast(app?.judgeMaxCalls, 1) ? app.judgeMaxCalls : DEFAULT_JUDGE_MAX_CALLS,
   };
+}
+
+// Where the n-th judge call of a run works: its own report dir and holdout branches, so nothing a previous call
+// left (spec.md, verdict.json, the writer's branch) is picked up again. The first call keeps the old names
+export function judgeCallNames(issue, n) {
+  const suffix = n > 1 ? `-${n}` : "";
+  return {
+    dir: `judge${suffix}`,
+    branch: `holdout/judge-issue-${issue}${suffix}`,
+    repairBranch: `holdout/judge-issue-${issue}${suffix}-repair`,
+  };
+}
+
+// Whether to actually ask the judge about a decideJudge decision, given the calls already made in this run.
+// calls: [{ attempt, ids, from, gatesBroke, implementation }] (implementation: the IDs it answered "implementation" for)
+// Returns { ask, skipped }: skipped is the reason for one log line when there were IDs to judge but it isn't asked
+export function allowJudgeCall(decision, { calls = [], attempt, judgeAfter = DEFAULT_JUDGE_AFTER, judgeMaxCalls = DEFAULT_JUDGE_MAX_CALLS } = {}) {
+  if (!decision || decision.ids.length === 0) return { ask: false, skipped: null };
+  const no = (skipped) => ({ ask: false, skipped });
+  if (calls.length >= judgeMaxCalls) {
+    return no(`already asked ${calls.length} time${calls.length === 1 ? "" : "s"} in this run (judgeMaxCalls ${judgeMaxCalls})`);
+  }
+  if (decision.gatesBroke && calls.some((c) => c.gatesBroke && c.from === decision.from)) {
+    return no("already asked about these failures after the gates broke");
+  }
+  // The same failures it already blamed on the implementation: the answer would be the same, until the hints had
+  // their chance in as many attempts as the old two-in-a-row rule
+  const needed = Math.max(2, judgeAfter);
+  const lastImpl = (id) => Math.max(-Infinity, ...calls.filter((c) => c.implementation?.includes(id)).map((c) => c.attempt));
+  // Asked again as soon as one of them is new to it (or its verdict is old enough)
+  if (decision.ids.every((id) => attempt - lastImpl(id) < needed)) {
+    const at = Math.max(...decision.ids.map(lastImpl));
+    return no(`${decision.ids.join(", ")} already judged as implementation after attempt ${at}; asking again once they fail ${needed} attempts after that`);
+  }
+  return { ask: true, skipped: null };
 }
 
 // history: [{ gates, ids, intermittent? }] per attempt so far, the latest last.
