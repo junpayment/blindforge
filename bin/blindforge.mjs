@@ -50,9 +50,12 @@ import {
   describeFailure, failedTwice, flakyItem, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
 } from "./gates-flaky.mjs";
 import {
-  affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, referencedNote, regressWorkersArg, scopeLabel,
-  scoreReferenced,
+  affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, readRegressCount, referencedNote, regressWorkersArg,
+  scopeLabel, scoreReferenced,
 } from "./regress-scope.mjs";
+import {
+  decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, triageNames, triageSettings, triageTable,
+} from "./regress-triage.mjs";
 import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
 import { blindforgeCommit } from "./stats.mjs";
 import {
@@ -918,12 +921,12 @@ async function regress(appName, { affected, merged } = {}) {
   log(`regress: ${affected ? scope.label : "every hidden test"} against ${app.repo}@${sha}${workers ? ` (${workers})` : ""}`);
   try {
     const { summary: all } = runHoldout(ctx, { ...scope, ...(workers ? { args: workers } : {}) });
-    if (!affected) noteFullRegress(app.name);
     const split = splitUnmerged(all, unmerged);
     const summary = split.counted;
+    const failing = summary.filter((x) => x.status !== "passed").map((x) => x.id);
+    if (!affected) noteFullRegress(app.name, { passed: failing.length === 0 });
     const skippedNote = unmergedNote(split);
     if (skippedNote) log(`regress: ${skippedNote}`);
-    const failing = summary.filter((x) => x.status !== "passed").map((x) => x.id);
     const tests = reportTests(join(ctx.reportDir, "report.json"));
     const specOf = (id) => tests.find((t) => t.id === id)?.file?.match(/(\d{3})-/)?.[1];
 
@@ -946,13 +949,157 @@ async function regress(appName, { affected, merged } = {}) {
       "",
       "Either a change broke these, or the tests are wrong. Check them against their specs.",
     ].join("\n");
+    let issue = open?.number;
     if (open) sh("gh", ["issue", "comment", String(open.number), "-R", app.repo, "--body", body]);
-    else sh("gh", ["issue", "create", "-R", app.repo, "--title", title, "--body", body]);
+    else issue = issueNumber(sh("gh", ["issue", "create", "-R", app.repo, "--title", title, "--body", body]));
     log(`regress: ${failing.length} failing: ${failing.join(", ")}`);
+
+    // Ask the judge about the failures (regressTriage), then put what came of it into the issue's body
+    let triage;
+    try {
+      triage = triageRegress(ctx, failing, { sha, tests, regressIssue: issue, workers });
+    } catch (e) {
+      log(`regress triage: stopped: ${e.message.split("\n")[0]}`);
+      triage = { skip: `the triage stopped (${e.message.split("\n")[0]})` };
+    }
+    if (!triage) return 1;
+    const table = triageTable(triage.rows ?? [], { skip: triage.skip });
+    if (issue && table) {
+      try {
+        sh("gh", ["issue", "edit", String(issue), "-R", app.repo, "--body", `${body}\n${table}`]);
+      } catch (e) {
+        log(`regress triage: could not update the regress issue: ${e.message.split("\n")[0]}`);
+      }
+    }
+    if (triage.unresolved && triage.unresolved.length === 0) {
+      log("regress: every failure was an outdated test, and they pass after the fix");
+      if (!affected) noteFullRegress(app.name, { passed: true });
+      if (issue && !affected) {
+        sh("gh", ["issue", "close", String(issue), "-R", app.repo, "--comment", `${FACTORY_MARK}\n✅ The judge found only outdated tests. They were fixed in the holdout and pass on ${sha}.`]);
+      }
+      return 0;
+    }
     return 1;
   } finally {
     rmSync(ctx.workspace, { recursive: true, force: true });
     rmSync(ctx.holdout, { recursive: true, force: true });
+  }
+}
+
+const issueNumber = (url) => Number(String(url).match(/\/issues\/(\d+)/)?.[1]) || null;
+
+// The changes on the base branch the judge should suspect first: since the last full run that passed, or the latest
+function recentChanges(ctx) {
+  const { lastPassAt } = readRegressCount(ctx.app.name);
+  const gitLog = (...range) => parseRecentLog(sh("git", ["-C", ctx.workspace, "log", "--first-parent", "--format=%x1e%h%x09%cI%x09%s", "--name-only", ...range]));
+  try {
+    const since = lastPassAt ? gitLog(`--since=${lastPassAt}`, "-n", "40") : [];
+    return since.length ? { commits: since, since: lastPassAt } : { commits: gitLog("-n", "15") };
+  } catch (e) {
+    log(`regress triage: could not read the recent changes: ${e.message.split("\n")[0]}`);
+    return { commits: [] };
+  }
+}
+
+// The regress triage (bin/regress-triage.mjs): the judge looks at the failing IDs in batches, against the base branch
+// and every spec. Outdated tests are fixed in the holdout and run again, regressions become app issues (one per spec),
+// spec problems become spec PRs, the rest stays in the regress issue. Returns runTriage's outcome, { skip } when
+// nothing was triaged, or null when triage is off.
+// The judge and the test writer take no heavy slot; the re-run of the fixed tests takes one, like any holdout run
+function triageRegress(ctx, failing, { sha, tests, regressIssue, workers }) {
+  const { app } = ctx;
+  const settings = triageSettings(app);
+  const decision = decideTriage(failing, settings);
+  if (!settings.on) return null;
+  if (decision.skip) {
+    log(`regress triage: ${decision.skip}`);
+    return { skip: decision.skip };
+  }
+  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY) {
+    const skip = "CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY is not set";
+    log(`regress triage: ${skip}`);
+    return { skip };
+  }
+  setStatus({ stage: "regress triage" });
+  const specs = appSpecs(ctx.workspace);
+  const specFiles = specs.map((s) => `specs/${s.file}`);
+  const specOf = specsOf(decision.ids, tests, specs);
+  const runId = basename(ctx.reportRoot);
+  const base = app.baseBranch;
+  const note = regressNote({ sha, base, ...recentChanges(ctx) });
+  const fetchHoldout = () => sh("git", ["-C", ctx.holdout, "fetch", "-q", "origin", base], { timeout: CLONE_TIMEOUT_MS });
+  return runTriage({
+    ids: decision.ids, failing, specOf, log,
+    issueContext: { sha, base, regressIssue, mark: FACTORY_MARK },
+    judge: (batch, n) => askJudge(ctx, batch.ids, {
+      dirName: triageNames(runId, n).dir,
+      specFile: batch.specs[0] ?? "specs/",
+      history: `- regression run on ${base} at ${sha}: failed ${batch.ids.join(", ")}`,
+      regressNote: note,
+    }).verdict,
+    // Each batch's fix starts from the holdout's base branch, which has the earlier batches' fixes merged
+    fixTests: (items, { batch, n }) => {
+      const names = triageNames(runId, n);
+      fetchHoldout();
+      return fixTestsFromJudge(ctx, items, join(ctx.reportRoot, names.dir), n, {
+        branch: names.branch, from: `origin/${base}`, mustHave: items.map((x) => x.id),
+        about: batch.specs.join(", ") || "the specs", label: `regress ${sha}`, ref: `regress ${app.repo}@${sha}`,
+      });
+    },
+    // Once more, with every fix merged, against the same base branch
+    rerun: (ids) => {
+      fetchHoldout();
+      sh("git", ["-C", ctx.holdout, "checkout", "-q", "--detach", `origin/${base}`]);
+      const rctx = { ...ctx, reportDir: join(ctx.reportRoot, "triage-rerun") };
+      mkdirSync(rctx.reportDir, { recursive: true });
+      return runHoldout(rctx, { grep: idGrep(ids), label: "the tests the judge's fix changed", ...(workers ? { args: workers } : {}) }).summary;
+    },
+    openIssue: ({ title, body }) => {
+      const open = JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--search", `"${title}" in:title`, "--json", "number,title"]))
+        .find((i) => i.title === title);
+      if (open) {
+        sh("gh", ["issue", "comment", String(open.number), "-R", app.repo, "--body", body]);
+        return open.number;
+      }
+      return issueNumber(sh("gh", ["issue", "create", "-R", app.repo, "--title", title, "--body", body]));
+    },
+    proposeSpec: ({ items, verdict, n }) => proposeRegressSpecChange(ctx, items, verdict, {
+      dir: join(ctx.reportRoot, triageNames(runId, n).dir), branch: triageNames(runId, n).specBranch, sha, specFiles, regressIssue,
+    }),
+  });
+}
+
+// A spec verdict in the regress triage: a PR with the judge's corrected spec, left for a human to merge. Returns its url, or null
+function proposeRegressSpecChange(ctx, items, verdict, { dir, branch, sha, specFiles, regressIssue }) {
+  const file = proposedSpecFile(verdict, specFiles);
+  const proposed = join(dir, "spec.md");
+  if (!file || !existsSync(proposed)) {
+    log(`regress triage: spec problem in ${items.map((x) => x.id).join(", ")}, but the judge didn't propose a spec file${file ? "" : " (or named none it could correct)"}`);
+    return null;
+  }
+  const sdir = join(ROOT, "work", ctx.app.name, `${basename(ctx.workspace)}-${basename(branch)}`);
+  try {
+    const sctx = { ...ctx, workspace: cloneFresh(ctx.app.repo, sdir, { branch }), branch };
+    copyFileSync(proposed, join(sdir, file));
+    sh("git", ["-C", sdir, "add", "--", file]);
+    if (spawnSync("git", ["-C", sdir, "diff", "--cached", "--quiet"]).status === 0) return null;
+    sh("git", ["-C", sdir, "commit", "-q", "-m", `spec: correct ${file} (judge, regress ${sha})`]);
+    const url = openPr(sctx, {
+      force: true, draft: false,
+      title: `spec: correct ${file} (regress)`,
+      body: [
+        `⚖️ A regression run on \`${sha}\` found failing acceptance tests, and the judge traced them to the spec:`,
+        "",
+        ...items.map((x) => `- **${x.id}**: ${x.specProblem}`),
+        "",
+        `Review and merge this by hand.${regressIssue ? ` Found by the regression run in #${regressIssue}.` : ""}`,
+      ].join("\n"),
+    });
+    setStatus({ pr: undefined });
+    log(`regress triage: spec PR: ${url}`);
+    return url;
+  } finally {
+    rmSync(sdir, { recursive: true, force: true });
   }
 }
 
@@ -1357,40 +1504,50 @@ function mergeHoldoutBranch(ctx, wctx, title, body) {
   return url;
 }
 
+// One judge call in its own fresh dir under the run's reports: copies the attempt's report (and the failures' attachments),
+// writes history.md, runs the judge and reads verdict.json. Returns { dir, verdict } (verdict null if unreadable).
+// Shared by a build's judge (adjudicate) and the regress triage
+function askJudge(ctx, ids, { reportDir = ctx.reportDir, dirName, specFile, history = "", gatesLog, gatesNote = "", priorHints = "", escalation = "", regressNote = "" }) {
+  const dir = join(ctx.reportRoot, dirName);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  copyFileSync(join(reportDir, "report.json"), join(dir, "report.json"));
+  if (gatesLog && existsSync(gatesLog)) copyFileSync(gatesLog, join(dir, "gates.log"));
+  const attachments = copyFailureAttachments(reportDir, dir, ids);
+  writeFileSync(join(dir, "history.md"), history);
+  const jctx = { ...ctx, reportDir: dir };
+  runAgent(jctx, render("judge.md", { specFile, ids: ids.map((id) => `- ${id}`).join("\n"), gatesNote, priorHints,
+    escalation, attachments: attachmentsNote(attachments), regressNote,
+  }), "judge", "judge");
+  let verdict = null;
+  try { verdict = JSON.parse(readFileSync(join(dir, "verdict.json"), "utf8")); } catch { /* none, or unreadable */ }
+  return { dir, verdict };
+}
+
 // The judge: the only role that sees both the implementation and the hidden tests.
 // It decides test / implementation / spec / unsure per ID. blindforge passes on only spec-grounded messages:
 // test findings to the test writer, implementation findings to the implementer, spec problems to a human (spec PR).
 // n: the judge call's number in this run. Each call works in its own fresh dir (judgeCallNames)
 function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, why = "failed", n = 1, judgeEscalateAfter } = {}) {
-  const dir = join(ctx.reportRoot, judgeCallNames(ctx.issue, n).dir);
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  copyFileSync(join(reportDir, "report.json"), join(dir, "report.json"));
-  // When the gates broke after these tests failed, show the judge the latest gates log too
-  if (gatesLog && existsSync(gatesLog)) copyFileSync(gatesLog, join(dir, "gates.log"));
   const ledger = ctx.hintLedger ?? emptyLedger();
-  const priorHints = priorHintsNote(ledger, ids);
   // IDs it kept blaming on the implementation that still fail: make it re-examine the test's procedure first
   const escalated = escalatedIds(ids, implementationCounts(ledger), { judgeEscalateAfter });
   if (escalated.length) {
     log(`judge: ${escalated.map((e) => `${e.id} (${e.times}×)`).join(", ")} already judged as implementation and still failing. Asking it to re-examine the test's procedure first`);
   }
-  const attachments = copyFailureAttachments(reportDir, dir, ids);
-  writeFileSync(join(dir, "history.md"), history
-    .map((h) => `- attempt ${h.attempt}: ${h.gates ? `failed ${h.ids.join(", ") || "(none)"}` : "gates failed"}`).join("\n"));
   log(`judge: ${ids.join(", ")} ${why}. Asking the judge whether the test, the implementation or the spec is wrong`);
-  const jctx = { ...ctx, reportDir: dir };
-  const gatesNote = gatesLog
-    ? "These tests failed, and the implementation attempts after that failed the gates (lint / typecheck / unit / e2e) instead. `/out/gates.log` is the latest gates output. The implementer may have bent the code toward a wrong test or spec and broken an existing check, so weigh the spec against the existing specs and checks."
-    : "";
-  runAgent(jctx, render("judge.md", { specFile: ctx.target.file, ids: ids.map((id) => `- ${id}`).join("\n"), gatesNote, priorHints,
-    escalation: escalationNote(escalated), attachments: attachmentsNote(attachments),
-  }), "judge", "judge");
-
-  let verdict;
-  try {
-    verdict = JSON.parse(readFileSync(join(dir, "verdict.json"), "utf8"));
-  } catch {
+  const { dir, verdict } = askJudge(ctx, ids, {
+    reportDir, dirName: judgeCallNames(ctx.issue, n).dir, specFile: ctx.target.file,
+    history: history.map((h) => `- attempt ${h.attempt}: ${h.gates ? `failed ${h.ids.join(", ") || "(none)"}` : "gates failed"}`).join("\n"),
+    // When the gates broke after these tests failed, show the judge the latest gates log too
+    gatesLog,
+    gatesNote: gatesLog
+      ? "These tests failed, and the implementation attempts after that failed the gates (lint / typecheck / unit / e2e) instead. `/out/gates.log` is the latest gates output. The implementer may have bent the code toward a wrong test or spec and broken an existing check, so weigh the spec against the existing specs and checks."
+      : "",
+    priorHints: priorHintsNote(ledger, ids),
+    escalation: escalationNote(escalated),
+  });
+  if (!verdict) {
     log("judge: no readable verdict.json. Continuing without it");
     return {};
   }
@@ -1462,27 +1619,31 @@ function copyFailureAttachments(reportDir, dir, ids) {
   return copied;
 }
 
-function fixTestsFromJudge(ctx, items, dir, n = 1) {
-  const { branch } = judgeCallNames(ctx.issue, n);
-  sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch]);
+// The regress triage passes its own branch (from: the holdout's base branch, so each batch's PR has only its own fix),
+// the IDs that must still have a test, and how to name the change
+function fixTestsFromJudge(ctx, items, dir, n = 1, {
+  branch = judgeCallNames(ctx.issue, n).branch, from, mustHave = ctx.target?.ids ?? [], about = ctx.target?.file,
+  label = `issue #${ctx.issue}`, ref = `${ctx.app.repo}#${ctx.issue}`,
+} = {}) {
+  sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch, ...(from ? [from] : [])]);
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(dir, "writer"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   const findings = items.map((x) => `- **${x.id}**: ${x.toWriter}`).join("\n");
   runAgent(wctx, render("holdout-fix.md", { findings }), "judge", "holdout-writer");
-  if (!commitHoldout(ctx.holdout, `holdout: fix tests flagged by the judge (issue #${ctx.issue})`)) {
+  if (!commitHoldout(ctx.holdout, `holdout: fix tests flagged by the judge (${label})`)) {
     log("judge: the test writer changed nothing");
     return false;
   }
   const listed = listHoldoutIds(ctx);
-  const missing = ctx.target.ids.filter((id) => !listed.has(id));
+  const missing = mustHave.filter((id) => !listed.has(id));
   if (missing.length > 0) {
     log(`judge: after the test fix, these IDs have no test: ${missing.join(", ")}. Dropping the fix`);
     sh("git", ["-C", ctx.holdout, "reset", "-q", "--hard", "HEAD~1"]);
     return false;
   }
   lintWriterChange(ctx, wctx, "judge");
-  mergeHoldoutBranch(ctx, wctx, `holdout: fix tests flagged by the judge (${ctx.app.repo}#${ctx.issue})`, [
-    `🤖 The judge found that these tests didn't check what ${ctx.target.file} says. The test writer fixed them against the spec (it never saw the implementation).`,
+  mergeHoldoutBranch(ctx, wctx, `holdout: fix tests flagged by the judge (${ref})`, [
+    `🤖 The judge found that these tests didn't check what ${about} says. The test writer fixed them against the spec (it never saw the implementation).`,
     "",
     findings,
   ].join("\n"));
@@ -2168,7 +2329,7 @@ const usage = `usage:
   blindforge build <app> <issue>
   blindforge resume <app> <issue>        continue from the issue's open draft PR (e.g. after a spec fix)
   blindforge deploy <app>
-  blindforge regress <app>                run every hidden test against the base branch; failures go into one issue
+  blindforge regress <app>                run every hidden test against the base branch; failures go into one issue and the judge triages them
   blindforge queue <app> <issue>... [--parallel N] [--regress-at-end] [--dry-run]   build issues in order, N at once
   blindforge preview <app> <pr-number|branch>   (set the port with PREVIEW_PORT, default 8787)`;
 

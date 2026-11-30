@@ -1,0 +1,298 @@
+// Triage of a failing regression run: instead of only opening a regress issue for a human, ask the judge about each
+// failing ID, the same question a build asks (test / implementation / spec), against the base branch and every spec.
+//
+// After a run of redesign specs, most failures of a full regression are tests that a later spec made outdated (its
+// table of changes to earlier criteria), a few are real regressions, a few are test-procedure bugs. Sorting them by
+// hand is exactly the judge's job, so `regress` now does it (regressTriage, default on):
+//
+//   test            the test writer fixes the tests (the same path as a build's judge fix), then those IDs run once more
+//   implementation  one app issue per spec ("spec: specs/<file>.md" on top, the IDs, the judge's behaviour-level hints,
+//                   the change it suspects). Not built automatically
+//   spec            a spec PR with the judge's corrected spec, left for a human to merge
+//   unsure          stays in the regress issue with the judge's question
+//
+// More than regressTriageMaxIds failures (default 60) are not triaged: something bigger broke.
+// Pure functions; blindforge.mjs runs the judge, the writer, gh and git.
+
+import { guessSpec, withSpecLine } from "./flaky-spec.mjs";
+import { scrubHint } from "./judge-hints.mjs";
+
+export const DEFAULT_TRIAGE_MAX_IDS = 60;
+export const TRIAGE_BATCH = 15;
+export const VERDICTS = ["test", "implementation", "spec", "unsure"];
+
+const wholeAtLeast = (v, min) => Number.isInteger(v) && v >= min;
+
+// regressTriage (default true; false = only the regress issue, the old behaviour)
+// regressTriageMaxIds (default 60; 0 = no limit)
+export function triageSettings(app) {
+  return {
+    on: app?.regressTriage !== false,
+    maxIds: wholeAtLeast(app?.regressTriageMaxIds, 0) ? app.regressTriageMaxIds : DEFAULT_TRIAGE_MAX_IDS,
+  };
+}
+
+// Whether to triage these failing IDs (HARNESS, a run without a usable report, is never judged).
+// Returns { ids, skip }: skip is the reason for one log line and the regress issue when nothing is triaged
+export function decideTriage(failing, settings) {
+  const ids = [...new Set(failing)].filter((id) => id !== "HARNESS");
+  if (!settings.on) return { ids: [], skip: "regressTriage is off" };
+  if (ids.length === 0) return { ids: [], skip: failing.length ? "only HARNESS failed (no usable report)" : "nothing failed" };
+  if (settings.maxIds > 0 && ids.length > settings.maxIds) {
+    return { ids: [], skip: `${ids.length} failing tests is more than regressTriageMaxIds (${settings.maxIds}): something bigger broke, so the judge wasn't asked` };
+  }
+  return { ids, skip: null };
+}
+
+// The spec each ID belongs to: tests [{ id, title, file }] of the report, specs [{ file, text }] of the base branch.
+// Returns Map<id, "specs/<file>.md" | null>
+export function specsOf(ids, tests, specs) {
+  const out = new Map();
+  for (const id of ids) {
+    const t = tests.find((x) => x.id === id) ?? { title: `${id} `, file: undefined };
+    out.set(id, guessSpec({ title: t.title ?? `${id} `, file: t.file }, specs).file);
+  }
+  return out;
+}
+
+// Batches for the judge: the IDs grouped by spec, and small groups packed together, at most `size` IDs per call.
+// A spec with more than `size` failing IDs is split into several calls. Returns [{ specs: [file], ids: [id] }]
+export function triageBatches(ids, specOf, { size = TRIAGE_BATCH } = {}) {
+  const groups = new Map();
+  for (const id of ids) {
+    const key = specOf.get(id) ?? null;
+    groups.set(key, [...(groups.get(key) ?? []), id]);
+  }
+  // Known specs in file order, then the IDs no spec claims
+  const keys = [...groups.keys()].sort((a, b) => (a === null) - (b === null) || String(a).localeCompare(String(b), "en", { numeric: true }));
+  const batches = [];
+  let cur = null;
+  for (const key of keys) {
+    const group = groups.get(key);
+    for (let i = 0; i < group.length; i += size) {
+      const part = group.slice(i, i + size);
+      if (!cur || cur.ids.length + part.length > size) {
+        cur = { specs: [], ids: [] };
+        batches.push(cur);
+      }
+      if (key && !cur.specs.includes(key)) cur.specs.push(key);
+      cur.ids.push(...part);
+    }
+  }
+  return batches;
+}
+
+// The judge's verdict.json for a batch, sorted: { test, implementation, spec, unsure, missing }. Items are the judge's
+// objects; missing are the batch's IDs it said nothing about. Only IDs of the batch count; the first verdict per ID wins
+export function sortVerdicts(verdict, ids) {
+  const want = new Set(ids);
+  const seen = new Set();
+  const out = { test: [], implementation: [], spec: [], unsure: [], missing: [] };
+  for (const x of verdict?.ids ?? []) {
+    if (!want.has(x?.id) || seen.has(x.id) || !VERDICTS.includes(x.verdict)) continue;
+    seen.add(x.id);
+    out[x.verdict].push(x);
+  }
+  out.missing = ids.filter((id) => !seen.has(id));
+  return out;
+}
+
+// The spec file the judge's /out/spec.md corrects in regress mode (top-level "specFile"), if it names one that exists
+export function proposedSpecFile(verdict, existing) {
+  const f = String(verdict?.specFile ?? "").trim().replace(/^\/impl\//, "");
+  return /^specs\/[\w.-]+\.md$/.test(f) && existing.includes(f) ? f : null;
+}
+
+// `git log --first-parent --format=%x1e%h%x09%cI%x09%s --name-only` of the base branch → [{ sha, at, subject, specs }]
+export function parseRecentLog(text) {
+  return String(text ?? "").split("\x1e").map((chunk) => chunk.trim()).filter(Boolean).map((chunk) => {
+    const [head, ...files] = chunk.split("\n").map((l) => l.trim()).filter(Boolean);
+    const [sha, at, ...rest] = head.split("\t");
+    return { sha, at, subject: rest.join("\t"), specs: files.filter((f) => /^specs\/[\w.-]+\.md$/.test(f)) };
+  });
+}
+
+// The {{regressNote}} block of judge.md: regress mode, with the changes on the base branch since the last passing full
+// run (since: its time) or the latest ones
+export function regressNote({ sha, base, commits = [], since = null }) {
+  const lines = commits.map((c) => `- \`${c.sha}\` ${c.subject}${c.specs.length ? ` (specs: ${c.specs.join(", ")})` : ""}`);
+  return [
+    "## Regress mode",
+    "",
+    `This is not a build. There is no implementation in flight: \`/impl/\` is the base branch \`${base}\` at \`${sha}\`, and these tests fail there in a regression run of every hidden test. Ignore "the spec for this issue" above: each failing ID belongs to its own spec under \`/impl/specs/\`. Read every spec that touches it, especially later specs with a table of changes to earlier criteria.`,
+    "",
+    "- `test`: the test doesn't check what the specs say **now**. Most often an older test that a later spec made outdated, or a test-procedure bug. In `toWriter`, quote the current spec text and name the spec that changed the criterion.",
+    "- `implementation` means a **regression on the base branch**: the specs are clear and the app no longer does what they say. The `toImplementer` hint is the same behaviour-level hint as always, and becomes an issue for a later build. Also add `\"suspect\"` to that ID: which recent change most likely caused it, as a spec file and/or a commit or PR from the list below (or \"unknown\").",
+    "- `spec`: as usual. Write the corrected spec to `/out/spec.md` only for **one** spec file per call, and name that file at the top level of verdict.json: `\"specFile\": \"specs/<file>.md\"`.",
+    "- `/out/history.md` says which run this is. There are no earlier attempts.",
+    "",
+    lines.length
+      ? `Changes on \`${base}\`${since ? ` since the last full regression run that passed (${since})` : " (the latest ones)"}, newest first:\n\n${lines.join("\n")}`
+      : "No list of recent changes is available.",
+  ].join("\n");
+}
+
+// The IDs per spec for the issues of regressions: [{ spec, ids, items }] in spec order (null last)
+export function groupBySpec(items, specOf) {
+  const groups = new Map();
+  for (const x of items) {
+    const key = specOf.get(x.id) ?? null;
+    groups.set(key, [...(groups.get(key) ?? []), x]);
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => (a === null) - (b === null) || String(a).localeCompare(String(b), "en", { numeric: true }))
+    .map(([spec, xs]) => ({ spec, ids: xs.map((x) => x.id), items: xs }));
+}
+
+export const regressionTitle = (spec, base = "main") => `regression on ${base}: ${spec ?? "acceptance tests of an unknown spec"}`;
+
+// The app issue for the regressions of one spec. The hints are scrubbed of anything that looks like test code, as
+// they are for the implementer in a build. Returns { title, body, dropped: [{ id, sentence }] }
+export function regressionIssue({ spec, items }, { sha, base, regressIssue, mark = "" } = {}) {
+  const dropped = [];
+  const hint = (x) => {
+    const { text, dropped: d } = scrubHint(x.toImplementer);
+    for (const sentence of d) dropped.push({ id: x.id, sentence });
+    return text || "(the judge gave no usable hint)";
+  };
+  const suspects = [...new Set(items.map((x) => String(x.suspect ?? "").trim()).filter((s) => s && !/^unknown$/i.test(s)))];
+  const body = [
+    ...(mark ? [mark] : []),
+    `🔁 A regression run found these acceptance tests failing on \`${base}\` at \`${sha}\`, and the judge traced them to the implementation: the specs are clear, and the app no longer does what they say.`,
+    "",
+    `IDs: ${items.map((x) => x.id).join(", ")}`,
+    "",
+    "What to fix (what a user does, what happens now, what the spec requires, where to look):",
+    "",
+    ...items.map((x) => `- **${x.id}**: ${hint(x)}`),
+    "",
+    suspects.length ? `Suspected cause: ${suspects.join("; ")}` : "Suspected cause: unknown",
+    ...(regressIssue ? ["", `Found by the regression run in #${regressIssue}.`] : []),
+  ].join("\n");
+  const guess = spec ? { file: spec, why: "" } : { file: null, why: "the judge's failing IDs belong to no spec it could find" };
+  return { title: regressionTitle(spec, base), body: withSpecLine(body, guess), dropped };
+}
+
+const cell = (s) => String(s ?? "").replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
+
+// The triage table for the regress issue. rows: [{ id, spec, verdict, outcome }]. No test content goes in here
+// (the app repo never sees the tests): only IDs, specs, the verdict and what blindforge did about it
+export function triageTable(rows, { skip } = {}) {
+  if (skip) return ["", "### Triage", "", `Not triaged: ${skip}.`].join("\n");
+  if (rows.length === 0) return "";
+  const count = (v) => rows.filter((r) => r.verdict === v).length;
+  const summary = [...VERDICTS, "none"].filter((v) => count(v)).map((v) => `${v === "none" ? "no verdict" : v} ${count(v)}`).join(", ");
+  return [
+    "",
+    "### Triage",
+    "",
+    `The judge looked at each failing test against the base branch and every spec: ${summary}.`,
+    "",
+    "| ID | spec | verdict | outcome |",
+    "| --- | --- | --- | --- |",
+    ...rows.map((r) => `| ${cell(r.id)} | ${cell(r.spec?.replace(/^specs\//, "") ?? "?")} | ${cell(r.verdict === "none" ? "no verdict" : r.verdict)} | ${cell(r.outcome)} |`),
+  ].join("\n");
+}
+
+// The table's rows from what happened. sorted: the merged sortVerdicts of every batch.
+// testResults: Map<id, "passes" | "fails" | "not-fixed">; issues: Map<id, number>; specPrs: Map<id, url>
+export function triageRows({ sorted, specOf, testResults = new Map(), issues = new Map(), specPrs = new Map() }) {
+  const rows = [];
+  const spec = (id) => specOf.get(id) ?? null;
+  for (const x of sorted.test) {
+    const r = testResults.get(x.id);
+    rows.push({ id: x.id, spec: spec(x.id), verdict: "test",
+      outcome: r === "passes" ? "test fixed in the holdout; passes now" : r === "fails" ? "test fixed in the holdout; still fails (needs a human)" : "test fix not applied (needs a human)" });
+  }
+  for (const x of sorted.implementation) {
+    const n = issues.get(x.id);
+    rows.push({ id: x.id, spec: spec(x.id), verdict: "implementation", outcome: n ? `regression: #${n}` : "regression (the issue could not be opened)" });
+  }
+  for (const x of sorted.spec) {
+    const url = specPrs.get(x.id);
+    rows.push({ id: x.id, spec: spec(x.id), verdict: "spec", outcome: `${String(x.specProblem ?? "").trim() || "spec problem"}${url ? ` Spec PR: ${url}` : " (no spec PR: fix the spec by hand)"}` });
+  }
+  for (const x of sorted.unsure) rows.push({ id: x.id, spec: spec(x.id), verdict: "unsure", outcome: `needs a human: ${x.question ?? "(no question)"}` });
+  for (const id of sorted.missing) rows.push({ id, spec: spec(id), verdict: "none", outcome: "the judge said nothing about it (needs a human)" });
+  const order = new Map(rows.map((r, i) => [r.id, i]));
+  return rows.sort((a, b) => (a.spec === null) - (b.spec === null) || String(a.spec).localeCompare(String(b.spec), "en", { numeric: true }) || order.get(a.id) - order.get(b.id));
+}
+
+// Merge the sortVerdicts of several batches
+export function mergeSorted(list) {
+  const out = { test: [], implementation: [], spec: [], unsure: [], missing: [] };
+  for (const s of list) for (const k of Object.keys(out)) out[k].push(...(s[k] ?? []));
+  return out;
+}
+
+// The IDs still failing after the triage: every failing ID except the tests that were fixed and pass now
+export const unresolvedIds = (failing, testResults) => failing.filter((id) => testResults.get(id) !== "passes");
+
+// Names for one triage call of a regress run (runId: the run's report dir name), so runs side by side don't collide
+export function triageNames(runId, n) {
+  const safe = String(runId).replace(/[^\w.-]/g, "-");
+  return { dir: `triage-${n}`, branch: `holdout/regress-triage-${safe}-${n}`, specBranch: `spec/regress-triage-${safe}-${n}` };
+}
+
+// The whole triage, with every effect passed in (so the routing can be tested with a stub judge). Synchronous, like the
+// rest of blindforge's phases.
+//   judge(batch, n)                      → the parsed verdict.json of that call, or null (no readable verdict)
+//   fixTests(items, { batch, n })        → true when the test writer's fix was merged into the holdout
+//   rerun(ids)                           → [{ id, status }] of running those IDs once more
+//   openIssue({ title, body, spec, ids }) → the app issue's number, or null
+//   proposeSpec({ items, verdict, batch, n }) → the spec PR's url, or null
+// Returns { sorted, rows, testResults, issues, specPrs, unresolved }
+export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, openIssue, proposeSpec, issueContext = {}, log = () => {} }) {
+  const batches = triageBatches(ids, specOf);
+  const perBatch = [];
+  const fixed = [];
+  const specPrs = new Map();
+  batches.forEach((batch, i) => {
+    const n = i + 1;
+    log(`regress triage: asking the judge about ${batch.ids.join(", ")} (${n}/${batches.length}${batch.specs.length ? `; ${batch.specs.join(", ")}` : ""})`);
+    let verdict = null;
+    try { verdict = judge(batch, n); } catch (e) { log(`regress triage: the judge call failed: ${String(e?.message ?? e).split("\n")[0]}`); }
+    const sorted = sortVerdicts(verdict, batch.ids);
+    perBatch.push(sorted);
+    const names = (xs) => xs.map((x) => x.id ?? x).join(", ") || "-";
+    log(`regress triage: test ${names(sorted.test)} / implementation ${names(sorted.implementation)} / spec ${names(sorted.spec)} / unsure ${names(sorted.unsure)}${sorted.missing.length ? ` / no verdict ${names(sorted.missing)}` : ""}`);
+    if (sorted.test.length) {
+      let ok = false;
+      try { ok = fixTests(sorted.test, { batch, n }); } catch (e) { log(`regress triage: the test fix failed: ${String(e?.message ?? e).split("\n")[0]}`); }
+      if (ok) fixed.push(...sorted.test.map((x) => x.id));
+    }
+    if (sorted.spec.length) {
+      let url = null;
+      try { url = proposeSpec({ items: sorted.spec, verdict, batch, n }); } catch (e) { log(`regress triage: could not open the spec PR: ${String(e?.message ?? e).split("\n")[0]}`); }
+      for (const x of sorted.spec) if (url) specPrs.set(x.id, url);
+    }
+  });
+  const sorted = mergeSorted(perBatch);
+
+  // The fixed tests run once more against the same base branch
+  const testResults = new Map(sorted.test.map((x) => [x.id, "not-fixed"]));
+  if (fixed.length) {
+    let summary = [];
+    try { summary = rerun(fixed) ?? []; } catch (e) { log(`regress triage: could not re-run the fixed tests: ${String(e?.message ?? e).split("\n")[0]}`); }
+    for (const id of fixed) {
+      const results = summary.filter((x) => x.id === id);
+      testResults.set(id, results.length && results.every((x) => x.status === "passed") ? "passes" : "fails");
+    }
+    const passing = fixed.filter((id) => testResults.get(id) === "passes");
+    log(`regress triage: after the test fix, ${passing.length} of ${fixed.length} pass${passing.length < fixed.length ? `; still failing: ${fixed.filter((id) => !passing.includes(id)).join(", ")}` : ""}`);
+  }
+
+  // One issue per spec for the regressions
+  const issues = new Map();
+  for (const group of groupBySpec(sorted.implementation, specOf)) {
+    const { title, body, dropped } = regressionIssue(group, issueContext);
+    if (dropped.length) log(`regress triage: dropped ${dropped.length} sentence${dropped.length === 1 ? "" : "s"} that looked like test details from the hints for ${[...new Set(dropped.map((d) => d.id))].join(", ")}`);
+    let n = null;
+    try { n = openIssue({ title, body, spec: group.spec, ids: group.ids }); } catch (e) { log(`regress triage: could not open the issue for ${group.ids.join(", ")}: ${String(e?.message ?? e).split("\n")[0]}`); }
+    if (n) for (const id of group.ids) issues.set(id, n);
+  }
+  if (issues.size) log(`regress triage: regressions filed as ${[...new Set(issues.values())].map((n) => `#${n}`).join(", ")}`);
+
+  const rows = triageRows({ sorted, specOf, testResults, issues, specPrs });
+  return { sorted, rows, testResults, issues, specPrs, unresolved: unresolvedIds(failing, testResults) };
+}

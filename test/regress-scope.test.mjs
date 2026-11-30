@@ -45,6 +45,15 @@ test("affected mode runs full every Nth merge, and a full run resets the count",
   assert.equal(fullRegressDue(app, { stateDir }), true);
 });
 
+test("a passing full run moves lastPassAt; a failing one and the merges after it keep it", () => {
+  const stateDir = tmp();
+  assert.equal(readRegressCount("p", { stateDir }).lastPassAt, null);
+  noteFullRegress("p", { stateDir, at: "2026-01-01T00:00:00Z", passed: true });
+  noteFullRegress("p", { stateDir, at: "2026-01-02T00:00:00Z" });
+  planRegressAfterMerge({ name: "p", regressAfterMerge: "affected" }, { stateDir });
+  assert.deepEqual(readRegressCount("p", { stateDir }), { mergesSinceFull: 1, lastFullAt: "2026-01-02T00:00:00Z", lastPassAt: "2026-01-01T00:00:00Z" });
+});
+
 test("full mode and off", () => {
   const stateDir = tmp();
   assert.equal(planRegressAfterMerge({ name: "b", regressAfterMerge: true }, { stateDir }), "full");

@@ -32,6 +32,10 @@ test("the judge sees the hints already given, and the fix prompt has a place for
   assert.match(prompt("fix.md"), /\{\{hints\}\}/);
 });
 
+test("the judge prompt has a place for the regress mode", () => {
+  assert.match(prompt("judge.md"), /\{\{regressNote\}\}/);
+});
+
 test("the conflict prompt has a place for the holdout's note", () => {
   assert.match(prompt("resolve-conflicts.md"), /\{\{note\}\}/);
 });

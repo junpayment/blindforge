@@ -1,0 +1,244 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  DEFAULT_TRIAGE_MAX_IDS, decideTriage, groupBySpec, parseRecentLog, proposedSpecFile, regressionIssue, regressNote, runTriage, sortVerdicts,
+  specsOf, triageBatches, triageNames, triageRows, triageSettings, triageTable, unresolvedIds,
+} from "../bin/regress-triage.mjs";
+
+const spec = (rows) => ["# Spec", "", "## Acceptance criteria", "", "| ID | Criterion |", "| --- | --- |", ...rows.map((id) => `| ${id} | something |`)].join("\n");
+const specs = [
+  { file: "001-sign-in.md", text: spec(["A1", "A2", "A3"]) },
+  { file: "002-timer.md", text: spec(Array.from({ length: 20 }, (_, i) => `B${i + 1}`)) },
+  { file: "003-history.md", text: spec(["C1", "C2"]) },
+];
+const tests = [
+  { id: "A1", title: "A1 signs in", file: "sign-in.spec.ts" },
+  { id: "C2", title: "C2 lists runs", file: "history.spec.ts" },
+  { id: "Z9", title: "Z9 orphan", file: "orphan.spec.ts" },
+];
+
+test("triageSettings: on by default, max 60, 0 = no limit, false turns it off", () => {
+  assert.deepEqual(triageSettings({}), { on: true, maxIds: DEFAULT_TRIAGE_MAX_IDS });
+  assert.equal(DEFAULT_TRIAGE_MAX_IDS, 60);
+  assert.deepEqual(triageSettings({ regressTriage: false, regressTriageMaxIds: 0 }), { on: false, maxIds: 0 });
+  assert.equal(triageSettings({ regressTriageMaxIds: -1 }).maxIds, 60);
+  assert.equal(triageSettings({ regressTriageMaxIds: "5" }).maxIds, 60);
+});
+
+test("decideTriage: off, HARNESS only, too many, and the IDs to judge", () => {
+  assert.match(decideTriage(["A1"], { on: false, maxIds: 60 }).skip, /off/);
+  assert.match(decideTriage(["HARNESS"], { on: true, maxIds: 60 }).skip, /HARNESS/);
+  const many = Array.from({ length: 61 }, (_, i) => `B${i}`);
+  const big = decideTriage(many, { on: true, maxIds: 60 });
+  assert.deepEqual(big.ids, []);
+  assert.match(big.skip, /61 failing tests is more than regressTriageMaxIds \(60\)/);
+  assert.equal(decideTriage(many, { on: true, maxIds: 0 }).ids.length, 61);
+  assert.deepEqual(decideTriage(["A1", "HARNESS", "A1", "C2"], { on: true, maxIds: 60 }), { ids: ["A1", "C2"], skip: null });
+});
+
+test("specsOf: by the IDs the specs define, null when none does", () => {
+  const m = specsOf(["A1", "C2", "B3", "Z9"], tests, specs);
+  assert.equal(m.get("A1"), "specs/001-sign-in.md");
+  assert.equal(m.get("C2"), "specs/003-history.md");
+  assert.equal(m.get("B3"), "specs/002-timer.md"); // not in the report: the ID alone
+  assert.equal(m.get("Z9"), null);
+});
+
+test("triageBatches: grouped by spec, small groups packed, big groups split, at most 15 per call", () => {
+  const ids = ["C1", "Z9", ...Array.from({ length: 18 }, (_, i) => `B${i + 1}`), "A2", "A1"];
+  const specOf = specsOf(ids, tests, specs);
+  const batches = triageBatches(ids, specOf);
+  assert.ok(batches.every((b) => b.ids.length <= 15));
+  assert.deepEqual(batches.flatMap((b) => b.ids).sort(), [...ids].sort());
+  // Spec 001's 2 IDs, then spec 002's 18 as 15 + 3, the last 3 packed with spec 003 and the IDs of no spec
+  assert.deepEqual(batches, [
+    { specs: ["specs/001-sign-in.md"], ids: ["A2", "A1"] },
+    { specs: ["specs/002-timer.md"], ids: Array.from({ length: 15 }, (_, i) => `B${i + 1}`) },
+    { specs: ["specs/002-timer.md", "specs/003-history.md"], ids: ["B16", "B17", "B18", "C1", "Z9"] },
+  ]);
+  // Groups are never split across batches unless they're bigger than the batch
+  const small = triageBatches(["A1", "A2", "C1", "C2"], specsOf(["A1", "A2", "C1", "C2"], tests, specs), { size: 3 });
+  assert.deepEqual(small.map((b) => b.ids), [["A1", "A2"], ["C1", "C2"]]);
+});
+
+test("sortVerdicts: only the batch's IDs, first verdict wins, unknown verdicts and silence are missing", () => {
+  const s = sortVerdicts({ ids: [
+    { id: "A1", verdict: "test", toWriter: "x" },
+    { id: "A1", verdict: "implementation" },
+    { id: "A2", verdict: "bogus" },
+    { id: "Q1", verdict: "test" },
+    { id: "A3", verdict: "unsure", question: "?" },
+  ] }, ["A1", "A2", "A3", "C1"]);
+  assert.deepEqual(s.test.map((x) => x.id), ["A1"]);
+  assert.deepEqual(s.implementation, []);
+  assert.deepEqual(s.unsure.map((x) => x.id), ["A3"]);
+  assert.deepEqual(s.missing, ["A2", "C1"]);
+  assert.deepEqual(sortVerdicts(null, ["A1"]).missing, ["A1"]);
+});
+
+test("proposedSpecFile: only an existing spec file", () => {
+  const files = ["specs/001-sign-in.md"];
+  assert.equal(proposedSpecFile({ specFile: "/impl/specs/001-sign-in.md" }, files), "specs/001-sign-in.md");
+  assert.equal(proposedSpecFile({ specFile: "specs/009-nope.md" }, files), null);
+  assert.equal(proposedSpecFile({ specFile: "../etc/passwd" }, files), null);
+  assert.equal(proposedSpecFile({}, files), null);
+});
+
+test("parseRecentLog and regressNote list the recent changes with their specs", () => {
+  const text = "\x1eabc1234\t2026-01-02T00:00:00Z\tAdd export (#12)\n\nspecs/004-export.md\nsrc/a.ts\n\x1edef5678\t2026-01-01T00:00:00Z\tFix\tthing\n\nsrc/b.ts\n";
+  const commits = parseRecentLog(text);
+  assert.deepEqual(commits, [
+    { sha: "abc1234", at: "2026-01-02T00:00:00Z", subject: "Add export (#12)", specs: ["specs/004-export.md"] },
+    { sha: "def5678", at: "2026-01-01T00:00:00Z", subject: "Fix\tthing", specs: [] },
+  ]);
+  const note = regressNote({ sha: "abc1234", base: "main", commits, since: "2025-12-31T00:00:00Z" });
+  assert.match(note, /## Regress mode/);
+  assert.match(note, /no implementation in flight/);
+  assert.match(note, /regression on the base branch/);
+  assert.match(note, /"suspect"/);
+  assert.match(note, /"specFile": "specs\/<file>.md"/);
+  assert.match(note, /since the last full regression run that passed \(2025-12-31T00:00:00Z\)/);
+  assert.match(note, /- `abc1234` Add export \(#12\) \(specs: specs\/004-export.md\)/);
+  assert.match(regressNote({ sha: "a", base: "main" }), /No list of recent changes/);
+});
+
+test("regressionIssue: spec line first, IDs, scrubbed hints, suspected cause", () => {
+  const items = [
+    { id: "A1", verdict: "implementation", toImplementer: "Steps: sign in. Observed: the list shows 0 items. Use page.getByRole('list') to see.", suspect: "specs/004-export.md (#12)" },
+    { id: "A2", verdict: "implementation", toImplementer: "Required (spec 001 A2): the name is shown.", suspect: "unknown" },
+  ];
+  const { title, body, dropped } = regressionIssue({ spec: "specs/001-sign-in.md", items }, { sha: "abc1234", base: "main", regressIssue: 7, mark: "<!-- mark -->" });
+  assert.equal(title, "regression on main: specs/001-sign-in.md");
+  assert.equal(body.split("\n")[0], "spec: specs/001-sign-in.md");
+  assert.match(body, /IDs: A1, A2/);
+  assert.match(body, /- \*\*A1\*\*: Steps: sign in\. Observed: the list shows 0 items\.$/m);
+  assert.doesNotMatch(body, /getByRole/);
+  assert.deepEqual(dropped.map((d) => d.id), ["A1"]);
+  assert.match(body, /Suspected cause: specs\/004-export.md \(#12\)$/m);
+  assert.match(body, /Found by the regression run in #7\./);
+  assert.match(body, /<!-- mark -->/);
+
+  const unknown = regressionIssue({ spec: null, items: [items[1]] }, { sha: "a", base: "main" });
+  assert.doesNotMatch(unknown.body, /^spec:/m);
+  assert.match(unknown.body, /Add a `spec: specs\/<file>.md` line/);
+  assert.match(unknown.body, /Suspected cause: unknown/);
+});
+
+test("groupBySpec: one group per spec, unknown last", () => {
+  const specOf = new Map([["A1", "specs/001-sign-in.md"], ["C1", "specs/003-history.md"], ["Z9", null], ["A2", "specs/001-sign-in.md"]]);
+  const groups = groupBySpec([{ id: "Z9" }, { id: "C1" }, { id: "A1" }, { id: "A2" }], specOf);
+  assert.deepEqual(groups.map((g) => [g.spec, g.ids]), [["specs/001-sign-in.md", ["A1", "A2"]], ["specs/003-history.md", ["C1"]], [null, ["Z9"]]]);
+});
+
+test("triageTable: the outcome per ID, no test content, or why nothing was triaged", () => {
+  const specOf = new Map([["A1", "specs/001-sign-in.md"], ["A2", "specs/001-sign-in.md"], ["C1", "specs/003-history.md"], ["C2", "specs/003-history.md"], ["Z9", null]]);
+  const sorted = {
+    test: [{ id: "A1", toWriter: "SECRET test detail" }, { id: "C2", toWriter: "x" }],
+    implementation: [{ id: "A2" }],
+    spec: [{ id: "C1", specProblem: "C1 contradicts | spec 002" }],
+    unsure: [],
+    missing: ["Z9"],
+  };
+  const rows = triageRows({
+    sorted, specOf, testResults: new Map([["A1", "passes"], ["C2", "fails"]]), issues: new Map([["A2", 41]]), specPrs: new Map([["C1", "https://example.test/pr/3"]]),
+  });
+  assert.deepEqual(rows.map((r) => r.id), ["A1", "A2", "C2", "C1", "Z9"]);
+  const table = triageTable(rows);
+  assert.match(table, /### Triage/);
+  assert.match(table, /test 2, implementation 1, spec 1, no verdict 1/);
+  assert.match(table, /\| A1 \| 001-sign-in.md \| test \| test fixed in the holdout; passes now \|/);
+  assert.match(table, /\| C2 \| 003-history.md \| test \| test fixed in the holdout; still fails/);
+  assert.match(table, /\| A2 \| 001-sign-in.md \| implementation \| regression: #41 \|/);
+  assert.match(table, /C1 contradicts \\\| spec 002 Spec PR: https:\/\/example.test\/pr\/3/);
+  assert.match(table, /\| Z9 \| \? \| no verdict \|/);
+  assert.doesNotMatch(table, /SECRET/);
+  assert.match(triageTable([], { skip: "too many" }), /Not triaged: too many\./);
+  assert.equal(triageTable([]), "");
+});
+
+test("unresolvedIds and triageNames", () => {
+  assert.deepEqual(unresolvedIds(["A1", "A2", "HARNESS"], new Map([["A1", "passes"], ["A2", "fails"]])), ["A2", "HARNESS"]);
+  assert.deepEqual(triageNames("2026-01-01T00-00-00-000Z", 2), {
+    dir: "triage-2", branch: "holdout/regress-triage-2026-01-01T00-00-00-000Z-2", specBranch: "spec/regress-triage-2026-01-01T00-00-00-000Z-2",
+  });
+});
+
+// A stub judge per batch, and recorders for every effect
+function harness(verdicts, { rerun = (ids) => ids.map((id) => ({ id, status: "passed" })), fixOk = true } = {}) {
+  const calls = { judge: [], fix: [], rerun: [], issues: [], specs: [] };
+  let issueNo = 100;
+  return {
+    calls,
+    deps: {
+      judge: (batch, n) => { calls.judge.push({ ids: batch.ids, n }); return verdicts(batch, n); },
+      fixTests: (items, { n }) => { calls.fix.push({ ids: items.map((x) => x.id), n }); return fixOk; },
+      rerun: (ids) => { calls.rerun.push(ids); return rerun(ids); },
+      openIssue: (x) => { calls.issues.push(x); return ++issueNo; },
+      proposeSpec: ({ items, n }) => { calls.specs.push({ ids: items.map((x) => x.id), n }); return `https://example.test/spec/${n}`; },
+    },
+  };
+}
+
+test("runTriage routes each verdict: tests fixed and re-run, regressions to one issue per spec, spec PR, unsure left", () => {
+  const ids = ["A1", "A2", "A3", "C1", "C2", "Z9"];
+  const specOf = specsOf(ids, tests, specs);
+  const table = {
+    A1: { verdict: "test", toWriter: "w" },
+    A2: { verdict: "implementation", toImplementer: "Steps: a. Observed: b. Required (spec 001 A2): c.", suspect: "specs/003-history.md" },
+    A3: { verdict: "implementation", toImplementer: "Steps: d." },
+    C1: { verdict: "spec", specProblem: "ambiguous" },
+    C2: { verdict: "implementation", toImplementer: "Steps: e." },
+    Z9: { verdict: "unsure", question: "which?" },
+  };
+  const { calls, deps } = harness((batch) => ({ ids: batch.ids.map((id) => ({ id, ...table[id] })) }));
+  const out = runTriage({ ids, failing: ids, specOf, ...deps, issueContext: { sha: "abc", base: "main", regressIssue: 5 } });
+  assert.equal(calls.judge.length, 1);
+  assert.deepEqual(calls.fix, [{ ids: ["A1"], n: 1 }]);
+  assert.deepEqual(calls.rerun, [["A1"]]);
+  assert.deepEqual(calls.issues.map((i) => [i.spec, i.ids]), [["specs/001-sign-in.md", ["A2", "A3"]], ["specs/003-history.md", ["C2"]]]);
+  assert.equal(calls.issues[0].body.split("\n")[0], "spec: specs/001-sign-in.md");
+  assert.deepEqual(calls.specs, [{ ids: ["C1"], n: 1 }]);
+  assert.deepEqual(Object.fromEntries(out.issues), { A2: 101, A3: 101, C2: 102 });
+  assert.equal(out.testResults.get("A1"), "passes");
+  assert.deepEqual(out.unresolved, ["A2", "A3", "C1", "C2", "Z9"]);
+  const byId = Object.fromEntries(out.rows.map((r) => [r.id, r]));
+  assert.equal(byId.Z9.verdict, "unsure");
+  assert.match(byId.C1.outcome, /Spec PR: https:\/\/example.test\/spec\/1/);
+});
+
+test("runTriage: all outdated tests that pass after the fix leave nothing unresolved", () => {
+  const ids = ["A1", "C2"];
+  const { calls, deps } = harness((batch) => ({ ids: batch.ids.map((id) => ({ id, verdict: "test", toWriter: "w" })) }));
+  const out = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...deps });
+  assert.deepEqual(calls.issues, []);
+  assert.deepEqual(out.unresolved, []);
+});
+
+test("runTriage: a fix that wasn't applied isn't re-run, and a still-failing test stays unresolved", () => {
+  const ids = ["A1", "C2"];
+  const verdicts = (batch) => ({ ids: batch.ids.map((id) => ({ id, verdict: "test", toWriter: "w" })) });
+  const notApplied = harness(verdicts, { fixOk: false });
+  const a = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...notApplied.deps });
+  assert.deepEqual(notApplied.calls.rerun, []);
+  assert.equal(a.testResults.get("A1"), "not-fixed");
+  assert.deepEqual(a.unresolved, ["A1", "C2"]);
+
+  const stillFails = harness(verdicts, { rerun: (xs) => xs.map((id) => ({ id, status: id === "C2" ? "failed" : "passed" })) });
+  const b = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...stillFails.deps });
+  assert.deepEqual(b.unresolved, ["C2"]);
+});
+
+test("runTriage: batches of at most 15, a judge that fails or says nothing leaves the IDs for a human", () => {
+  const ids = Array.from({ length: 20 }, (_, i) => `B${i + 1}`);
+  const { calls, deps } = harness((batch, n) => {
+    if (n === 1) throw new Error("judge timed out");
+    return null;
+  });
+  const logs = [];
+  const out = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...deps, log: (m) => logs.push(m) });
+  assert.deepEqual(calls.judge.map((c) => c.ids.length), [15, 5]);
+  assert.equal(out.sorted.missing.length, 20);
+  assert.equal(out.rows.every((r) => r.verdict === "none"), true);
+  assert.ok(logs.some((l) => /the judge call failed: judge timed out/.test(l)));
+  assert.deepEqual(calls.fix, []);
+});
