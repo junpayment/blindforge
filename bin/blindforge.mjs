@@ -1817,6 +1817,7 @@ async function preview(appName, ref) {
 
 const usage = `usage:
   blindforge status [--once]
+  blindforge stats <app> [--since <date>|<N>d] [--json] [--gh] [--state-dir <dir>]   speed and quality numbers from state/ (default: last 7 days)
   blindforge spec <app> <issue>
   blindforge holdout <app> <issue>
   blindforge run <app> <issue>
@@ -1841,6 +1842,14 @@ const commands = {
 if (cmd === "status") {
   const { statusTui } = await import("./status.mjs");
   await statusTui(ROOT, { once: rest.includes("--once") });
+} else if (cmd === "stats") {
+  const { statsMain } = await import("./stats.mjs");
+  try {
+    process.exit(statsMain(ROOT, rest, { loadApp }));
+  } catch (e) {
+    console.error(e.message);
+    process.exit(2);
+  }
 } else if (cmd === "queue") {
   const { queueMain } = await import("./queue.mjs");
   // Keep the Mac awake between builds too (e.g. while waiting for a dependency)
