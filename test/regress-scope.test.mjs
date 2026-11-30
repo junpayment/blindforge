@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  affectedIds, fullRegressDue, fullRegressEvery, holdoutTestIds, noteFullRegress, planRegressAfterMerge,
-  readRegressCount, regressMode, regressWorkersArg, runFullRegressIfDue,
+  affectedIds, buildScopeIds, fullRegressDue, fullRegressEvery, holdoutTestIds, noteFullRegress, planRegressAfterMerge,
+  readRegressCount, referencedNote, regressMode, regressWorkersArg, runFullRegressIfDue, scopeLabel, scoreReferenced,
 } from "../bin/regress-scope.mjs";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "regress-scope-"));
@@ -86,4 +86,44 @@ test("holdoutTestIds reads test titles", () => {
   writeFileSync(join(dir, "tests", "sub", "002-b.spec.ts"), "test(`B1 z @golden`, () => {});");
   writeFileSync(join(dir, "tests", "node_modules", "x.js"), `test("N1 no", () => {});`);
   assert.deepEqual([...holdoutTestIds(dir)].sort(), ["A1", "A2", "B1"]);
+});
+
+// A spec that changes a row of an earlier spec, in a table, and builds on another
+const changingSpec = [
+  "| ID | Criterion |",
+  "|---|---|",
+  "| Q1 | the bar is 8px wide |",
+  "| Q2 | the bar has a label |",
+  "",
+  "## Changes to earlier specs",
+  "| Spec | Was | Now |",
+  "|---|---|---|",
+  "| 001 P4 | bar width ≥ 24px | 8px (Q1) |",
+  "",
+  "Builds on P7. HTTP2 and R9 are not tests.",
+].join("\n");
+const known = new Set(["P4", "P7", "P8", "Q1", "Q2"]);
+
+test("buildScopeIds adds the referenced IDs by default, the same ones as affectedIds", () => {
+  const r = buildScopeIds({ app: {}, ownIds: ["Q1", "Q2"], specText: changingSpec, knownIds: known });
+  assert.deepEqual(r, affectedIds({ ownIds: ["Q1", "Q2"], specText: changingSpec, knownIds: known }));
+  assert.deepEqual(r.referencedIds, ["P4", "P7"]);
+  assert.deepEqual(r.ids, ["Q1", "Q2", "P4", "P7"]);
+  assert.equal(scopeLabel({ file: "specs/002-bar.md", ...r }), "2 IDs of specs/002-bar.md + 2 referenced (P4, P7) + @golden");
+});
+
+test("scoreReferenced: false keeps only the spec's own IDs", () => {
+  assert.equal(scoreReferenced({}), true);
+  assert.equal(scoreReferenced(undefined), true);
+  assert.equal(scoreReferenced({ scoreReferenced: false }), false);
+  const r = buildScopeIds({ app: { scoreReferenced: false }, ownIds: ["Q1", "Q2", "Q1"], specText: changingSpec, knownIds: known });
+  assert.deepEqual(r, { ownIds: ["Q1", "Q2"], referencedIds: [], ids: ["Q1", "Q2"] });
+  assert.equal(scopeLabel({ file: "specs/002-bar.md", ...r }), "2 IDs of specs/002-bar.md + @golden");
+});
+
+test("referencedNote tells the writer which earlier tests it may update, or nothing", () => {
+  assert.equal(referencedNote([]), "");
+  const note = referencedNote(["P4", "P7"]);
+  assert.match(note, /P4, P7/);
+  assert.match(note, /explicitly changes/);
 });

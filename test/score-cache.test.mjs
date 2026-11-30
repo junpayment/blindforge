@@ -42,6 +42,13 @@ test("any part of the key differs: score again, saying what changed", () => {
   }
 });
 
+test("a scope that now includes referenced IDs does not reuse the old score", () => {
+  const record = recordOf();
+  const withReferenced = { grep: "(^| )(A1|A2|P4) |@golden", repeatCheck: 3 };
+  assert.deepEqual(decideReuse({ record, key: scoreKey({ ...parts, selection: withReferenced }) }),
+    { reuse: false, reason: "the test selection changed" });
+});
+
 test("no record, no key, or reuseScores off: score again", () => {
   assert.equal(decideReuse({ record: null, key: scoreKey(parts) }).reuse, false);
   assert.equal(decideReuse({ record: recordOf(), key: null }).reuse, false);

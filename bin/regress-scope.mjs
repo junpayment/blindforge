@@ -120,3 +120,34 @@ export function affectedIds({ ownIds = [], specText = "", knownIds = new Set() }
   const referencedIds = [...referenced].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
   return { ownIds: own, referencedIds, ids: [...own, ...referencedIds] };
 }
+
+// scoreReferenced (default true): a build also scores the tests of other specs its spec mentions, the same IDs an
+// "affected" regress run adds. A spec that changes rows of earlier specs then meets their old tests before the merge
+export const scoreReferenced = (app) => app?.scoreReferenced !== false;
+
+// What a build scores by default (holdoutScope other than "all"): the spec's own IDs, plus the referenced ones when
+// scoreReferenced is on. Returns { ownIds, referencedIds, ids } like affectedIds; the caller adds @golden
+export function buildScopeIds({ app, ownIds = [], specText = "", knownIds = new Set() }) {
+  if (!scoreReferenced(app)) {
+    const own = [...new Set(ownIds)];
+    return { ownIds: own, referencedIds: [], ids: own };
+  }
+  return affectedIds({ ownIds, specText, knownIds });
+}
+
+// "N IDs of <file> + M referenced (…) + @golden", for the log and the regress issue
+export function scopeLabel({ file, ownIds, referencedIds }) {
+  return `${ownIds.length} IDs of ${file}` +
+    `${referencedIds.length ? ` + ${referencedIds.length} referenced (${referencedIds.join(", ")})` : ""} + @golden`;
+}
+
+// For the holdout writer of a new spec: what to say about tests of earlier specs that this spec mentions.
+// The writer updates only the ones whose criteria the spec explicitly changes. "" when there are none
+export function referencedNote(referencedIds) {
+  if (!referencedIds.length) return "";
+  return [
+    `This spec mentions acceptance-criteria IDs of earlier specs that already have tests: ${referencedIds.join(", ")}.`,
+    "If the spec explicitly changes any of those criteria (e.g. a table of changes to earlier specs), also update those tests in this pass so they check the criterion as this spec now states it.",
+    "Change only the assertions the change affects, keep their names (`<ID> description`), and add a short note to the ID's row in `scenarios/`. Leave the tests of criteria the spec only refers to or builds on as they are.",
+  ].join(" ");
+}
