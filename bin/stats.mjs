@@ -74,6 +74,7 @@ export function errorCause(m) {
 //   attempts: implementation attempts ({ n, kind: agent|score, start, outcome: passed|failed|stopped|open, cause, incidents })
 //   phases:   [{ phase, start, end }]   (end null while it's still going)
 //   judges:   [{ at, test, implementation, spec, unsure }]
+//   extensions: attempts granted beyond maxAttempts because the run was still improving
 //   humanStops: [{ at, kind }], incidents: [{ at, kind: infra|stall|flaky }], mergedAt, stopped: infra|stall|other|null
 export function parseRun(raw) {
   const events = Array.isArray(raw?.events) ? raw.events : [];
@@ -84,7 +85,7 @@ export function parseRun(raw) {
     issue: ISSUE_COMMANDS.has(raw?.command) && /^\d+$/.test(target) ? target : null,
     startedAt: ms(raw?.startedAt) ?? ms(events[0]?.at),
     finishedAt, done: raw?.stage === "done" || finishedAt !== null, result: raw?.result ?? null,
-    attempts: [], phases: [], judges: [], humanStops: [], incidents: [], mergedAt: null, stopped: null,
+    attempts: [], phases: [], judges: [], humanStops: [], incidents: [], mergedAt: null, stopped: null, extensions: 0,
   };
   let phase = null;
   let attempt = null;
@@ -117,6 +118,8 @@ export function parseRun(raw) {
       if (attempt) Object.assign(attempt, { outcome: "failed", cause: failureCause(x[3]) });
     } else if ((x = m.match(/^judge: test (.+) \/ implementation (.+) \/ spec (.+) \/ unsure (.+)$/))) {
       run.judges.push({ at, test: idList(x[1]), implementation: idList(x[2]), spec: idList(x[3]), unsure: idList(x[4]) });
+    } else if (/^attempt \d+: still improving/.test(m)) {
+      run.extensions++;
     } else if (/^Merged: /.test(m)) {
       run.mergedAt = at;
     }
@@ -251,6 +254,7 @@ export function computeStats(rawRuns, { app, since, now = Date.now(), issueInfo 
     leadTime: { merged: merged.length, open: open.length, medianMs: median(leads), p90Ms: percentile(leads, 90) },
     firstPass: { merged: merged.length, firstPass: merged.filter((i) => i.firstPass).length, rate: share(merged.filter((i) => i.firstPass).length, merged.length) },
     attemptsPerMerged: { median: median(attemptsPer), mean: mean(attemptsPer) },
+    extraAttempts: { granted: sum(windowRuns.map((r) => r.extensions)), runs: windowRuns.filter((r) => r.extensions > 0).length },
     wastedAttempts: {
       attempts: attempts.length, wasted: wasted.length, byCause,
       share: Object.fromEntries(CAUSES.map((c) => [c, share(byCause[c], wasted.length)])),
@@ -293,6 +297,7 @@ export function renderStats(s) {
   row("最初の run でマージ", `${s.firstPass.firstPass}/${s.firstPass.merged}  (${pct(s.firstPass.rate)})`);
   head("3. マージ 1 件あたりの試行（AI の実装）");
   row("中央値 / 平均", `${num(s.attemptsPerMerged.median)} / ${num(s.attemptsPerMerged.mean)}`);
+  if (s.extraAttempts?.granted) row("maxAttempts 超えの追加", `${s.extraAttempts.granted} 回（${s.extraAttempts.runs} run）`);
   const w = s.wastedAttempts;
   head(`4. 無駄になった試行  ${w.wasted}/${w.attempts}`);
   const label = { infra: "インフラ", stall: "無応答で停止", flaky: "flaky", gates: "gates 失敗", holdout: "holdout 失敗", other: "その他" };

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  appSettings, attemptHistory, classify, estimate, fmt, lastRunActivity, NO_COLORS as c, pipeline, renderActivity,
+  appSettings, attemptHistory, attemptLabel, classify, estimate, fmt, lastRunActivity, NO_COLORS as c, pipeline, renderActivity,
   renderEstimate, renderHistory, renderPipeline, renderQueue, stallLevel, stageMedians, timeline,
 } from "../bin/progress.mjs";
 import { iso, judgedBuild, passingBuild, runningBuild } from "./fixtures.mjs";
@@ -203,4 +203,29 @@ test("fmt", () => {
   assert.equal(fmt(min(12.5)), "12m");
   assert.equal(fmt(min(12.5), { seconds: true }), "12m30s");
   assert.equal(fmt(min(65)), "1h05m");
+});
+
+test("attempts beyond maxAttempts: the label shows the extra ones, and the history lists every attempt", () => {
+  const ev = (x, msg) => ({ at: iso(x), msg });
+  const run = {
+    file: "extended", command: "run", app: "sample-app", target: "7", pid: 1, startedAt: iso(0), maxAttempts: 3,
+    result: "failed", finishedAt: iso(60),
+    events: [
+      ...[1, 2, 3, 4].flatMap((n) => [
+        ev(n * 10, `attempt ${n}: agent is working…`),
+        ev(n * 10 + 5, "gates: lint / types / unit / E2E"),
+        ev(n * 10 + 7, "holdout: acceptance tests (5 IDs of specs/001-thing.md + @golden)"),
+        ev(n * 10 + 9, `attempt ${n}: failed — Failed holdout scenarios: ${["A1", "A2", "A3", "A4"].slice(0, 5 - n).join(", ")}`),
+      ]),
+      ev(39.5, "attempt 3: still improving (failing 3 → 2); allowing one more attempt (4 of max 6)"),
+      ev(49.5, "attempt 4: not extending: failing 1, not fewer than the best earlier attempt (1)"),
+      ev(50, "Finished without passing. Draft PR: https://example.com/app/pull/3"),
+    ],
+  };
+  assert.equal(pipeline(run).find((x) => x.stage === "attempt").label, "attempt 4/3+1");
+  assert.deepEqual(attemptHistory(timeline(run)).map((r) => r.label), ["attempt 1", "attempt 2", "attempt 3", "attempt 4"]);
+  assert.deepEqual(classify("attempt 3: still improving (failing 3 → 2); allowing one more attempt (4 of max 6)"), {});
+  assert.equal(attemptLabel(2, { maxAttempts: 3, events: [] }), "2/3");
+  assert.equal(attemptLabel(4, { maxAttempts: 3 }), "4/3+");
+  assert.equal(attemptLabel(1, {}), "1/?");
 });

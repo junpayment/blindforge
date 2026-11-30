@@ -300,3 +300,24 @@ test("ghIssueInfo: closed issues only; a failed lookup is skipped", () => {
   const info = ghIssueInfo("example/app", ["1", "2", "3"], { exec });
   assert.deepEqual([...info], [["1", { closedAt: iso(5) }]]);
 });
+
+test("parseRun / computeStats: attempts beyond maxAttempts are counted like any other, and the extensions are counted", () => {
+  const raw = runFile("build", 8, 0, [
+    ...[1, 2, 3, 4].flatMap((n) => [
+      [n * 10, `attempt ${n}: agent is working…`],
+      [n * 10 + 5, `attempt ${n}: failed — Failed holdout scenarios: ${["A1", "A2", "A3", "A4"].slice(0, 5 - n).join(", ")}`],
+    ]),
+    [35, "attempt 3: still improving (failing 3 → 2); allowing one more attempt (4 of max 6)"],
+    [50, "attempt 5: agent is working…"],
+    [55, "attempt 5: passed"],
+    [56, "Merged: https://example.com/app/pull/4"],
+  ], { end: 57 });
+  const run = parseRun(raw);
+  assert.deepEqual(run.attempts.map((a) => [a.n, a.outcome]), [[1, "failed"], [2, "failed"], [3, "failed"], [4, "failed"], [5, "passed"]]);
+  assert.equal(run.extensions, 1);
+  const s = computeStats([raw], { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual(s.extraAttempts, { granted: 1, runs: 1 });
+  assert.equal(s.wastedAttempts.attempts, 5);
+  assert.match(renderStats(s), /maxAttempts 超えの追加\s+1 回（1 run）/);
+  assert.doesNotMatch(renderStats(computeStats(ALL, { app: "sample-app", since: T0, now: NOW })), /maxAttempts 超え/);
+});

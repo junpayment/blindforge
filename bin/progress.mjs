@@ -67,6 +67,14 @@ export function classify(message) {
   return {};
 }
 
+// "2/3", or "4/3+1" once a still-improving run got attempts beyond maxAttempts (one "still improving" line each)
+export function attemptLabel(n, run) {
+  const max = run?.maxAttempts ?? "?";
+  const extra = (run?.events ?? []).filter((e) => /^attempt \d+: still improving/.test(firstLine(e?.msg))).length;
+  if (extra > 0) return `${n}/${max}+${extra}`;
+  return typeof max === "number" && n > max ? `${n}/${max}+` : `${n}/${max}`;
+}
+
 function failure(why) {
   const ids = why.match(/Failed holdout scenarios: (.*)$/);
   if (ids) return { result: "failed", ids: idList(ids[1]) };
@@ -186,7 +194,7 @@ export function pipeline(run, { now = Date.now(), regressAfterMerge = false, tl 
     const item = { stage, label: stage, status, ms };
     if (stage === "attempt" && tl.passes.length) {
       const n = Math.max(...tl.passes.map((p) => p.attempt));
-      item.label = `attempt ${n}/${run.maxAttempts ?? "?"}`;
+      item.label = `attempt ${attemptLabel(n, run)}`;
       if (status === "current") {
         const p = tl.passes.at(-1);
         item.subs = ["ai", "gates", "holdout"].filter((k) => p.subs[k]).map((k) => ({
