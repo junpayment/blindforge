@@ -20,6 +20,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { spawnLimited } from "./stall.mjs";
 import { regressMode, runFullRegressIfDue } from "./regress-scope.mjs";
 
 const DEFAULT_MEMORY_PER_BUILD_GB = 4;
@@ -147,7 +148,7 @@ export function classify(code, childState) {
 // ---- Side effects ----
 
 function dockerMemTotal() {
-  const res = spawnSync("docker", ["info", "--format", "{{.MemTotal}}"], { encoding: "utf8", timeout: DOCKER_INFO_TIMEOUT_MS });
+  const res = spawnLimited("docker", ["info", "--format", "{{.MemTotal}}"], { encoding: "utf8", timeout: DOCKER_INFO_TIMEOUT_MS });
   if (res.error?.code === "ETIMEDOUT") throw new Error(`docker info did not answer within ${DOCKER_INFO_TIMEOUT_MS / 1000}s. Is Docker running?`);
   if (res.error) throw new Error(`could not run docker: ${res.error.message}`);
   const bytes = Number(String(res.stdout).trim());

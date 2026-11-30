@@ -57,7 +57,7 @@ export function checkDocker({ image, timeoutMs = 30_000 } = {}) {
   const sec = Math.round(timeoutMs / 1000);
   const probes = [["info", "--format", "{{.ServerVersion}}"], ...(image ? [["run", "--rm", "--network", "none", image, "true"]] : [])];
   for (const args of probes) {
-    const res = spawnSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
+    const res = spawnLimited("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
     if (res.error?.code === "ETIMEDOUT") return `Docker is not responding (\`docker ${args[0]}\` did not return within ${sec} seconds). Restart Docker and try again`;
     if (res.status !== 0) return `Docker is not responding (\`docker ${args[0]}\` failed: ${(res.stderr || res.error?.message || "").trim()})`;
   }
@@ -107,32 +107,47 @@ export function keepAwake(app) {
 }
 
 // Environment for running a command under the watchdog (see watch() below)
-export function watchEnv({ stallMs, files = [], marker }) {
-  return { BLINDFORGE_WATCH: JSON.stringify({ stallMs, files, marker }) };
+// killMs: how long after SIGTERM the command gets SIGKILL
+export function watchEnv({ stallMs, files = [], marker, killMs }) {
+  return { BLINDFORGE_WATCH: JSON.stringify({ stallMs, files, marker, killMs }) };
+}
+
+// spawnSync with a time limit that actually stops the command. spawnSync's own `timeout` sends one SIGTERM to its direct
+// child and then waits for it to exit. On macOS `docker` is a wrapper that runs `com.docker.cli` as its child, and when
+// Docker Desktop freezes neither of them exits on SIGTERM, so spawnSync never returns. Here the command runs under the
+// watchdog (no stall check), which on the time limit signals the command's whole process group and follows up with SIGKILL.
+// The result is spawnSync's: `error.code === "ETIMEDOUT"` (timedOut) on a timeout, otherwise the command's exit code
+export function spawnLimited(cmd, args, { env = process.env, killMs, ...opts } = {}) {
+  return spawnSync(process.execPath, [STALL_SCRIPT, cmd, ...args], { ...opts, env: { ...env, ...watchEnv({ stallMs: 0, killMs }) } });
 }
 
 // The watchdog: runs the command, passes stdin/stdout/stderr through, and exits with its exit code.
 // When neither its output nor any of `files` has changed for stallMs, it writes `marker` and stops the command
 // (SIGTERM, then SIGKILL). A SIGTERM from outside (spawnSync's timeout) is passed on the same way.
 // The command runs in its own process group and the signal goes to the whole group: `docker compose` runs as a child of
-// `docker`, and a child left behind would hold the output open
+// `docker`, and a child left behind would hold the output open.
+// With stallMs 0 there is nothing to watch, so the command writes to this process's stdout/stderr directly
 function watch([cmd, ...args]) {
-  const { stallMs, files = [], marker } = JSON.parse(process.env.BLINDFORGE_WATCH ?? "{}");
+  const { stallMs, files = [], marker, killMs = 15_000 } = JSON.parse(process.env.BLINDFORGE_WATCH ?? "{}");
   delete process.env.BLINDFORGE_WATCH;
-  const child = spawn(cmd, args, { stdio: ["inherit", "pipe", "pipe"], detached: true });
+  const child = spawn(cmd, args, { stdio: stallMs ? ["inherit", "pipe", "pipe"] : "inherit", detached: true });
   const signal = (sig) => {
     try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch {} }
   };
   let lastOutput = Date.now();
   const seen = () => { lastOutput = Date.now(); };
-  child.stdout.on("data", seen).pipe(process.stdout);
-  child.stderr.on("data", seen).pipe(process.stderr);
+  child.stdout?.on("data", seen).pipe(process.stdout);
+  child.stderr?.on("data", seen).pipe(process.stderr);
 
   let killer;
   const stop = () => {
     if (killer) return;
     signal("SIGTERM");
-    killer = setTimeout(() => signal("SIGKILL"), 15_000);
+    killer = setTimeout(() => {
+      signal("SIGKILL");
+      // Should something outside the group still hold the output open, don't wait for it forever
+      setTimeout(() => process.exit(128 + constants.signals.SIGKILL), 5_000).unref();
+    }, killMs);
     killer.unref();
   };
   process.on("SIGTERM", stop);
@@ -140,8 +155,7 @@ function watch([cmd, ...args]) {
   // The command is in its own group, so pass Ctrl+C on and wait for it to exit instead of leaving it behind
   process.on("SIGINT", () => signal("SIGINT"));
 
-  const poll = setInterval(() => {
-    if (!stallMs) return;
+  const poll = stallMs && setInterval(() => {
     const last = Math.max(lastOutput, lastActivity(files));
     if (Date.now() - last < stallMs) return;
     if (marker) {
