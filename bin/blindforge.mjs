@@ -40,6 +40,7 @@ import { allowJudgeCall, decideJudge, judgeCallNames, judgeSettings } from "./ju
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
+import { mergeHoldoutPr, syncHoldoutBranch } from "./holdout-merge.mjs";
 import { acceptanceIds, guessSpec, withSpecLine } from "./flaky-spec.mjs";
 import { describeFailure, flakyItem, gatesFeedbackFromLog, parseGatesFailures, retryable } from "./gates-flaky.mjs";
 import {
@@ -95,28 +96,36 @@ const sh = (cmd, args, opts = {}) =>
   execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], ...opts }).trim();
 
 // GitHub sometimes answers with a 5xx, or refuses a merge right after the base branch moved. Retry those a few times.
-// `done` says whether the call already took effect (e.g. the PR is merged), so a retry never repeats it
-function ghRetry(args, { tries = 3, waitSec = 15, done } = {}) {
+// `done` says whether the call already took effect (e.g. the PR is merged), so a retry never repeats it.
+// `stop(e)` says a retry can't help (e.g. the PR conflicts): the error is thrown at once
+function ghRetry(args, { tries = 3, waitSec = 15, done, stop } = {}) {
   for (let i = 1; ; i++) {
     try {
       return sh("gh", args);
     } catch (e) {
       if (done?.()) return "";
-      if (i >= tries) throw e;
+      if (i >= tries || stop?.(e)) throw e;
       log(`gh ${args.slice(0, 2).join(" ")} failed (${i}/${tries}). Retrying in ${waitSec}s`);
       spawnSync("sleep", [String(waitSec)]);
     }
   }
 }
-function mergePr(url) {
-  const merged = () => {
+// stopOnConflict: when GitHub says the PR conflicts with its base, throw at once with e.conflict set (the holdout's
+// own PRs merge the base in and try again, see bin/holdout-merge.mjs). Other failures are retried as before
+function mergePr(url, { stopOnConflict = false } = {}) {
+  const view = (field) => {
     try {
-      return sh("gh", ["pr", "view", url, "--json", "state", "-q", ".state"]) === "MERGED";
+      return sh("gh", ["pr", "view", url, "--json", field, "-q", `.${field}`]);
     } catch {
-      return false;
+      return "";
     }
   };
-  ghRetry(["pr", "merge", url, "--squash", "--delete-branch"], { done: merged });
+  const stop = (e) => {
+    if (view("mergeable") !== "CONFLICTING") return false;
+    e.conflict = true;
+    return true;
+  };
+  ghRetry(["pr", "merge", url, "--squash", "--delete-branch"], { done: () => view("state") === "MERGED", ...(stopOnConflict ? { stop } : {}) });
 }
 
 // App config lives in apps/<name>.yaml (.yml also works)
@@ -1215,10 +1224,59 @@ function commitHoldout(dir, message) {
   return staged;
 }
 
+// What the AI is told when the holdout's base branch conflicts with blindforge's own holdout PR (added to resolve-conflicts.md)
+const HOLDOUT_CONFLICT_NOTE = [
+  "**This merge is in the holdout repo (the acceptance tests and scenarios), not in the app.** The branch being merged into is a test change blindforge just made (new tests, or tests fixed against the spec); the base branch has other test changes, often a human's. Both sides are test corrections, so these rules replace the ones above where they differ:",
+  "",
+  "- Keep the intent of both sides.",
+  "- Where both sides changed the same assertion, step or scenario row, read the current spec under `/app/specs/` (read-only) and keep the change that matches the spec's text as it is now.",
+  "- If the spec doesn't settle it, keep the branch's change: it is the newer correction.",
+  "- Don't rename tests or IDs: each test's title starts with its acceptance criteria ID.",
+  "",
+].join("\n");
+
+// Merge the holdout's base branch into the holdout clone's PR branch. A conflict goes to the AI in the test writer's
+// container (it sees the app's specs, not the source), then lint, as after any change of the writer's.
+// Throws HoldoutConflict naming the files if it can't be resolved
+function syncHoldout(ctx, wctx) {
+  const base = ctx.app.baseBranch;
+  const rctx = { ...wctx, reportDir: join(wctx.reportDir, "resolve-conflicts") };
+  return syncHoldoutBranch(ctx.holdout, `origin/${base}`, {
+    branch: wctx.branch,
+    fetch: () => sh("git", ["-C", ctx.holdout, "fetch", "-q", "origin", base], { timeout: CLONE_TIMEOUT_MS }),
+    log,
+    resolve: ({ conflicted }) => {
+      mkdirSync(rctx.reportDir, { recursive: true });
+      runAgent(rctx, render("resolve-conflicts.md", {
+        base: `origin/${base}`, branch: wctx.branch, files: conflicted.map((f) => `- \`${f}\``).join("\n"), note: HOLDOUT_CONFLICT_NOTE,
+      }), "conflicts", "holdout-writer");
+    },
+    check: () => {
+      const lctx = { ...rctx, reportDir: join(rctx.reportDir, "lint") };
+      mkdirSync(lctx.reportDir, { recursive: true });
+      lintWriterChange(ctx, lctx, "holdout conflicts");
+    },
+  });
+}
+
+// Merge the holdout PR at url. Before that the base branch is merged into it (syncHoldout, then push); if GitHub still
+// says it conflicts (the base moved again), do that once more and retry
+function landHoldoutPr(ctx, wctx, url) {
+  mergeHoldoutPr({
+    merge: () => mergePr(url, { stopOnConflict: true }),
+    sync: () => {
+      syncHoldout(ctx, wctx);
+      sh("git", ["-C", ctx.holdout, "push", "-q", "--force", "origin", `HEAD:refs/heads/${wctx.branch}`]);
+    },
+    log,
+  });
+}
+
 // Push the holdout clone's current branch as a PR to the holdout repo and merge it
 function mergeHoldoutBranch(ctx, wctx, title, body) {
+  syncHoldout(ctx, wctx);
   const url = openPr(wctx, { draft: false, force: true, repo: ctx.app.holdoutRepo, title, body });
-  mergePr(url);
+  landHoldoutPr(ctx, wctx, url);
   log(`Merged the holdout: ${url}`);
   setStatus({ pr: undefined });
   return url;
@@ -1806,6 +1864,8 @@ async function holdout(appName, issue) {
       const r = summary.find((x) => x.id === id);
       return `| ${id} | ${r ? r.status : "(@prod: runs only in production)"} |`;
     });
+    // Other tests may have been merged into the holdout meanwhile; bring them in (a conflict goes to the AI)
+    syncHoldout(ctx, ctx);
     const url = openPr(ctx, {
       draft: false,
       force: true,
@@ -1826,7 +1886,7 @@ async function holdout(appName, issue) {
         ...rows,
       ].join("\n"),
     });
-    mergePr(url);
+    landHoldoutPr(ctx, ctx, url);
     rmSync(base, { recursive: true, force: true });
     log(`Merged the holdout: ${url}`);
     return 0;

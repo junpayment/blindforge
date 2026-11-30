@@ -16,6 +16,10 @@ test("the judge treats an older test that the current spec changes as outdated",
   assert.match(judge, /the test is outdated: verdict `test`, and update it to the current spec\./);
 });
 
+test("the conflict prompt has a place for the holdout's note", () => {
+  assert.match(prompt("resolve-conflicts.md"), /\{\{note\}\}/);
+});
+
 test("the test fix may update a test of an older spec that a newer spec changes", () => {
   assert.match(prompt("holdout-fix.md"), /older spec whose criterion a newer spec explicitly changes/);
 });
