@@ -215,7 +215,8 @@ Every `fullRegressEvery`-th merge (default 5) runs every test instead. The merge
 
 - **Lint and type-check**: the holdout repo's `npm run lint` (in [`templates/holdout`](templates/holdout)) runs ESLint rules that reject patterns that make tests flaky (fixed sleeps, reads that don't wait, `networkidle`, `force: true`), then `tsc --noEmit`, which catches mistakes such as calling a helper that only exists inside another test. The holdout agent has to pass it.
 - **Repeat check**: after a build passes, this spec's tests run `repeatCheck` (3) more times without retries. A test that fails even once counts as failing, so the judge looks at it if it keeps happening. Racy code gets caught here too.
-- **Ledger**: every test that passes only on retry, or fails when repeated, goes into `state/flaky.jsonl`. `blindforge status` lists the most frequent ones, and a test that's been flaky twice gets an issue in the holdout repo.
+- **Gates**: when the gates fail only on existing e2e tests in files the attempt didn't change, they run once more (`gatesRetryUnrelated`). If that passes, the attempt goes on and the tests are noted as flaky; if not, the failed tests are listed in the feedback for the next attempt.
+- **Ledger**: every test that passes only on retry, fails when repeated, or fails in the gates and passes on the re-run goes into `state/flaky.jsonl`. `blindforge status` lists the most frequent ones, and a test that's been flaky twice gets an issue in the holdout repo (in the app repo for the app's own e2e tests).
 
 ### Infrastructure failures
 
@@ -328,6 +329,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `regressAfterMerge` | After an auto-merge and deploy, run a regression. `"affected"`: the merged spec's tests, tests the spec mentions, and `@golden`. `"full"` (or `true`): every test. `false` (default): none |
 | `fullRegressEvery` | With `regressAfterMerge: "affected"`, every this many merges run every test instead (default 5, 0 = only by hand or at the end of a queue) |
 | `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |
+| `gatesRetryUnrelated` | When the gates fail only on e2e (Playwright) tests in files the attempt didn't change, run the gates once more; a pass then counts, and the tests go into the flaky ledger (default `true`, `false` = off) |
 | `repeatCheck` | After a pass, run this spec's tests this many more times without retries (default 3, 0 = off) |
 | `syncIgnorePaths` | Globs (`**`, `*`, `?`) for base-branch changes that don't need a re-score. If the base moves during a build and only these paths changed (and the hidden tests didn't), the base is merged in without scoring again (default `["specs/**", "docs/**", "design/**", "**/*.md"]`; `[]` = always re-score) |
 | `timeouts` | Time limits in minutes per phase: `agent` (30), `gates` (15), `holdout` (20), `holdoutWriter` (20, the test-writing AI) and `regress` (45, the full run). Set only the ones you want to change. The older key `timeoutsMinutes` still works; `timeouts` wins where both set a phase |

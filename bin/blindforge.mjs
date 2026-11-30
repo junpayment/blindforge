@@ -34,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { decideRescore } from "./sync-paths.mjs";
+import { allUnrelated, flakyItem, gatesFeedback, parsePlaywrightFailures } from "./gates-flaky.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
 import { checkDocker, dockerFailed, keepAwake, spawnLimited, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
 
@@ -420,6 +421,31 @@ function runGates(ctx) {
   throw new InfraError(`gates failed twice: ${why}. Log: ${ctx.reportDir}/gates.log`);
 }
 
+const readGatesLog = (ctx) => {
+  try { return readFileSync(join(ctx.reportDir, "gates.log"), "utf8"); } catch { return ""; }
+};
+
+// The gates, run once more when they failed only on e2e tests in files this attempt didn't change: an existing test
+// that fails now and then shouldn't cost a whole attempt. One re-run per scoring; `gatesRetryUnrelated: false` turns it off
+function runGatesRetryingUnrelated(ctx) {
+  if (runGates(ctx)) return true;
+  if (ctx.app.gatesRetryUnrelated === false) return false;
+  const failed = parsePlaywrightFailures(readGatesLog(ctx));
+  if (!failed) return false;
+  const changed = sh("git", ["-C", ctx.workspace, "diff", "--name-only", `origin/${ctx.app.baseBranch}...HEAD`]).split("\n").filter(Boolean);
+  if (!allUnrelated(failed, changed)) return false;
+  const names = failed.map((t) => `${t.file}:${t.line} › ${t.title}`).join(", ");
+  log(`gates: only e2e tests in files this attempt didn't change failed (${names}). Running the gates once more`);
+  copyFileSync(join(ctx.reportDir, "gates.log"), join(ctx.reportDir, "gates-first.log"));
+  if (!runGates(ctx)) {
+    log("gates: failed again on the re-run");
+    return false;
+  }
+  log(`gates: passed on the re-run, so the failure counts as flaky, not against the attempt (${names})`);
+  noteFlaky(ctx, failed.map(flakyItem), "failed in the gates, passed on a re-run; the attempt did not touch the file", { repo: ctx.app.repo });
+  return true;
+}
+
 function runHoldout(ctx, { grep, args, label } = {}) {
   // Stop Playwright a little before the container's limit, so a test that hangs still leaves a report
   // (the hung test shows up as timed out) instead of an empty one and a wasted retry
@@ -620,7 +646,8 @@ function reportTests(reportFile) {
 // The flaky ledger: state/flaky.jsonl, one line per test that passed only on retry or failed when repeated.
 // `blindforge status` shows it. A test that's been flaky twice gets an issue in the holdout repo (once)
 const FLAKY_LEDGER = join(STATE_DIR, "flaky.jsonl");
-function noteFlaky(ctx, items, how) {
+// repo: where an issue goes for a test that keeps being flaky (the holdout repo, or the app repo for its own e2e tests)
+function noteFlaky(ctx, items, how, { repo = ctx.app.holdoutRepo } = {}) {
   const seen = new Map(items.map((x) => [x.id, x]));
   if (seen.size === 0) return;
   mkdirSync(STATE_DIR, { recursive: true });
@@ -638,9 +665,9 @@ function noteFlaky(ctx, items, how) {
     if (count < 2) continue;
     const title = `flaky: ${x.title}`;
     try {
-      const open = JSON.parse(sh("gh", ["issue", "list", "-R", ctx.app.holdoutRepo, "--state", "open", "--search", `flaky ${x.id} in:title`, "--json", "title"]));
-      if (open.some((i) => i.title.startsWith(`flaky: ${x.id} `))) continue;
-      sh("gh", ["issue", "create", "-R", ctx.app.holdoutRepo, "--title", title, "--body", [
+      const open = JSON.parse(sh("gh", ["issue", "list", "-R", repo, "--state", "open", "--search", `flaky ${x.id} in:title`, "--json", "title"]));
+      if (open.some((i) => i.title === title || i.title.startsWith(`flaky: ${x.id} `))) continue;
+      sh("gh", ["issue", "create", "-R", repo, "--title", title, "--body", [
         `blindforge has seen this test pass only on retry, or fail when repeated, ${count} times.`,
         "",
         `- File: \`${x.file ?? "?"}\``,
@@ -648,7 +675,7 @@ function noteFlaky(ctx, items, how) {
         "",
         "Fix the test so it waits for the state it checks: no fixed sleeps, no reads that don't wait, nothing measured mid-animation. If the app itself is racy, say so here, so it can be fixed in the app.",
       ].join("\n")]);
-      log(`flaky: opened an issue in ${ctx.app.holdoutRepo} for ${x.id}`);
+      log(`flaky: opened an issue in ${repo} for ${x.id}`);
     } catch (e) {
       log(`flaky: could not open an issue for ${x.id}: ${e.message.split("\n")[0]}`);
     }
@@ -765,8 +792,8 @@ async function regress(appName, { affected } = {}) {
 
 // Gates, then the holdout. skipGates re-scores the same commit after only the tests changed
 function score(ctx, { skipGates = false } = {}) {
-  if (!skipGates && !runGates(ctx)) {
-    return { gates: false, passed: false, empty: false, ids: [], failures: "Failed: gates (one of lint / typecheck / test / e2e)" };
+  if (!skipGates && !runGatesRetryingUnrelated(ctx)) {
+    return { gates: false, passed: false, empty: false, ids: [], failures: gatesFeedback(parsePlaywrightFailures(readGatesLog(ctx))) };
   }
   const { passed, empty, summary } = runHoldout(ctx, buildScope(ctx));
   writeFileSync(join(ctx.reportDir, "holdout-result.json"), JSON.stringify(summary));

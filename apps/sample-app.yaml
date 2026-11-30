@@ -39,6 +39,8 @@ regressAfterMerge: false
 # regressWorkers: 4
 # After a pass, run this spec's tests this many more times without retries (0 turns it off)
 repeatCheck: 3
+# When the gates fail only on e2e tests in files the attempt didn't change, run the gates once more (false turns it off)
+# gatesRetryUnrelated: true
 
 # Time limits in minutes per phase. A phase that runs over is tried once more, then the build stops
 # as an infrastructure failure. Set only the ones you want to change (older configs may call this timeoutsMinutes)
