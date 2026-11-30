@@ -41,7 +41,9 @@ import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { describeFailure, flakyItem, gatesFeedbackFromLog, parseGatesFailures, retryable } from "./gates-flaky.mjs";
 import { affectedIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressWorkersArg } from "./regress-scope.mjs";
-import { acquireSlot, describeHolders, SLOT_COMMANDS, slotCount, slotsDisabled } from "./slots.mjs";
+import {
+  acquireSlot, acquireSlotSync, describeHolders, HEAVY_PREFIX, heavyCount, heavyDisabled, SLOT_COMMANDS, slotCount, slotsDisabled,
+} from "./slots.mjs";
 import { checkDocker, dockerFailed, keepAwake, spawnLimited, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -404,7 +406,50 @@ function commitWorkspace(ctx, attempt) {
   return staged;
 }
 
+// A machine-wide heavy slot (bin/slots.mjs) around one CPU-heavy phase: the gates, a holdout run, regress.
+// Taken before the phase's own time limit and stall watchdog start (they start inside compose), and given back as soon
+// as the phase ends, so the AI's phases of other builds go on meanwhile. The phase inside never waits for anything
+// else, so holding it can't deadlock with the build slots or the merge lock
+let heavyDepth = 0;
+function withHeavySlot(ctx, phase, fn) {
+  if (heavyDepth > 0 || heavyDisabled(ctx.app)) return fn();
+  const inMin = (ms) => `${Math.round(ms / 60_000)}m`;
+  // The holders by phase: "#12 gates, main regress"
+  const holders = (held) => describeHolders(held.map((h) => ({ ...h, command: h.phase ?? h.command })));
+  let waited = false;
+  const slot = acquireSlotSync(join(STATE_DIR, "slots"), {
+    n: heavyCount(ctx.app),
+    prefix: HEAVY_PREFIX,
+    info: { command: current?.command ?? phase, phase, app: ctx.app.name, target: current?.target ?? String(ctx.issue) },
+    onWait: ({ held, n, waitedMs, first }) => {
+      if (first) {
+        waited = true;
+        log(`waiting for a heavy slot for ${phase} (${held.length} in use: ${holders(held)}; at most ${n} at once)`);
+        setStatus({ stage: "waiting-heavy" });
+      } else {
+        log(`still waiting for a heavy slot for ${phase} (${inMin(waitedMs)}; in use: ${holders(held)})`);
+      }
+    },
+  });
+  if (waited) {
+    log(`got heavy slot ${slot.k + 1}/${slot.n} for ${phase} after waiting ${inMin(slot.waitedMs)}`);
+    setStatus({ heavyWaitMs: (current?.heavyWaitMs ?? 0) + slot.waitedMs });
+  }
+  heavyDepth++;
+  try {
+    return fn();
+  } finally {
+    heavyDepth--;
+    slot.release();
+  }
+}
+
+// The gates (both tries when the first is cut off) hold one heavy slot
 function runGates(ctx) {
+  return withHeavySlot(ctx, "gates", () => runGatesNow(ctx));
+}
+
+function runGatesNow(ctx) {
   let why = "dependency install failed (network or similar)";
   for (let i = 1; i <= 2; i++) {
     setStatus({ stage: "gates" });
@@ -454,7 +499,12 @@ function runGatesRetryingUnrelated(ctx) {
   return true;
 }
 
-function runHoldout(ctx, { grep, args, label } = {}) {
+// Every holdout run (scoring, the repeat check, the check against the unimplemented app, regress) holds a heavy slot
+function runHoldout(ctx, opts = {}) {
+  return withHeavySlot(ctx, ctx.issue === "regress" ? "regress" : "holdout", () => runHoldoutNow(ctx, opts));
+}
+
+function runHoldoutNow(ctx, { grep, args, label } = {}) {
   // Stop Playwright a little before the container's limit, so a test that hangs still leaves a report
   // (the hung test shows up as timed out) instead of an empty one and a wasted retry
   const limit = holdoutMinutes(ctx);

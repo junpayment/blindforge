@@ -15,7 +15,7 @@ import { listApps, NetMonitor, renderNetwork } from "./network.mjs";
 import { progressLabel, readProgress, renderProgress } from "./holdout-progress.mjs";
 import {
   appSettings, attemptHistory, attemptLabel, estimate, isQueue, lastRunActivity, NO_COLORS, pipeline, renderActivity, renderEstimate,
-  renderHistory, renderPipeline, renderQueue, timeline,
+  renderHistory, renderPipeline, renderQueue, stageLabel, timeline,
 } from "./progress.mjs";
 
 // NO_COLOR (https://no-color.org): no escape codes; the symbols (✓ ▶ ○ ✗ !) still carry the meaning
@@ -163,10 +163,6 @@ function collect(root) {
   const settings = Object.fromEntries([...new Set(runs.map((r) => r.app))].map((app) => [app, appSettings(root, app)]));
   return { runs, queues: readQueues(states), settings, containers: readContainers(), apps: listApps(root), flaky: readFlaky(root) };
 }
-
-// Readable names for stages stored as short keys in the state file (others are shown as they are)
-const STAGE_LABELS = { "waiting-slot": "waiting for slot" };
-const stageLabel = (stage) => STAGE_LABELS[stage] ?? stage ?? "";
 
 // The pipeline strip of a run (✓ done ▶ now ○ not yet ✗ failed ■ stopped)
 const strip = (r, settings, max) => {

@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  acquireSlot, describeHolders, listSlots, releaseSlot, slotCount, slotsDisabled, tryAcquire,
+  acquireSlot, acquireSlotSync, DEFAULT_HEAVY_PHASES, describeHolders, HEAVY_PREFIX, heavyCount, heavyDisabled, listSlots,
+  releaseSlot, slotCount, slotsDisabled, tryAcquire,
 } from "../bin/slots.mjs";
 
 const GB = 1024 ** 3;
@@ -193,3 +194,111 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
     releaseSlot(mine.slot);
   });
 }
+
+// ---- Heavy slots ----
+
+test("heavyCount: maxHeavyPhases, else maxParallelBuilds - 1 (at least 1), else 2", () => {
+  assert.equal(heavyCount({ maxHeavyPhases: 3 }), 3);
+  assert.equal(heavyCount({ maxHeavyPhases: 1, maxParallelBuilds: 4 }), 1);
+  assert.equal(heavyCount({ maxParallelBuilds: 3 }), 2);
+  assert.equal(heavyCount({ maxParallelBuilds: 1 }), 1);
+  assert.equal(heavyCount({}), DEFAULT_HEAVY_PHASES);
+  assert.equal(heavyCount({ maxParallelBuilds: 0 }), DEFAULT_HEAVY_PHASES); // build slots off: the default
+  assert.equal(heavyCount({ maxHeavyPhases: 0, maxParallelBuilds: 3 }), 2); // 0 means off; heavyDisabled says so
+  assert.throws(() => heavyCount({ maxHeavyPhases: -1 }), /maxHeavyPhases/);
+  assert.throws(() => heavyCount({ maxHeavyPhases: 1.5 }), /maxHeavyPhases/);
+});
+
+test("heavyDisabled: BLINDFORGE_NO_HEAVY_SLOTS=1 or maxHeavyPhases: 0, independent of the build slots", () => {
+  assert.equal(heavyDisabled({}, {}), false);
+  assert.equal(heavyDisabled({}, { BLINDFORGE_NO_HEAVY_SLOTS: "1" }), true);
+  assert.equal(heavyDisabled({}, { BLINDFORGE_NO_HEAVY_SLOTS: "0" }), false);
+  assert.equal(heavyDisabled({ maxHeavyPhases: 0 }, {}), true);
+  assert.equal(heavyDisabled({ maxParallelBuilds: 0 }, { BLINDFORGE_NO_SLOTS: "1" }), false);
+});
+
+test("build and heavy slots count separately in one directory", (t) => {
+  const dir = tmp(t);
+  const alive = () => true;
+  const b = tryAcquire(dir, { n: 1, pid: 601, alive });
+  const h = tryAcquire(dir, { n: 1, pid: 601, alive, prefix: HEAVY_PREFIX, info: { command: "build", phase: "gates", target: "1" } });
+  assert.equal(b.slot.k, 0);
+  assert.equal(h.slot.k, 0);
+  assert.match(h.slot.file, /heavy-0$/);
+  assert.equal(tryAcquire(dir, { n: 1, pid: 602, alive }).slot, null);
+  const full = tryAcquire(dir, { n: 1, pid: 602, alive, prefix: HEAVY_PREFIX });
+  assert.equal(full.slot, null);
+  assert.deepEqual(full.held.map((x) => x.phase), ["gates"]);
+  assert.deepEqual(listSlots(dir).map((s) => s.holder.pid), [601]);
+  assert.deepEqual(listSlots(dir, { prefix: HEAVY_PREFIX }).map((s) => s.holder.pid), [601]);
+  // A dead heavy holder is reaped without touching the build slots
+  const r = tryAcquire(dir, { n: 1, pid: 602, alive: (pid) => pid !== 601, prefix: HEAVY_PREFIX });
+  assert.equal(r.slot.k, 0);
+  assert.deepEqual(listSlots(dir).map((s) => s.holder.pid), [601]);
+});
+
+test("acquireSlotSync waits (blocking), reports the wait, and release() gives the slot back and drops the exit hook", async (t) => {
+  const dir = tmp(t);
+  // Another process holds the only heavy slot for a moment (a timer here can't fire while this process blocks)
+  const script = join(dir, "hold.mjs");
+  writeFileSync(script, `
+import { tryAcquire, releaseSlot, HEAVY_PREFIX } from ${JSON.stringify(SLOTS_URL)};
+const r = tryAcquire(process.argv[2], { n: 1, prefix: HEAVY_PREFIX, info: { command: "build", phase: "holdout", target: "9" } });
+console.log("held");
+setTimeout(() => { releaseSlot(r.slot); process.exit(0); }, 300);
+`);
+  const holder = startChild(dir, script, [dir]);
+  await until(() => holder.out.includes("held"));
+  const listeners = process.listenerCount("exit");
+  const waits = [];
+  const slot = acquireSlotSync(dir, { n: 1, prefix: HEAVY_PREFIX, pollMs: 20, remindMs: 100, onWait: (w) => waits.push(w) });
+  assert.ok(slot.waitedMs >= 150, String(slot.waitedMs));
+  assert.equal(waits[0].first, true);
+  assert.deepEqual(waits[0].held.map((h) => h.phase), ["holdout"]);
+  assert.ok(waits.length >= 2);
+  assert.equal(process.listenerCount("exit"), listeners + 1);
+  slot.release();
+  assert.equal(process.listenerCount("exit"), listeners);
+  assert.ok(!existsSync(slot.file));
+  await holder.done;
+});
+
+// A build-like child: takes a build slot, then runs `phases` heavy phases (each holding a heavy slot for holdMs),
+// with an "agent" pause before each that holds no heavy slot. Notes when it holds and gives back each heavy slot
+const BUILD_CHILD = `
+import { appendFileSync } from "node:fs";
+import { acquireSlot, acquireSlotSync, HEAVY_PREFIX } from ${JSON.stringify(SLOTS_URL)};
+const [dir, builds, heavy, phases, holdMs, logFile] = process.argv.slice(2);
+const t = () => performance.timeOrigin + performance.now();
+await acquireSlot(dir, { n: Number(builds), pollMs: 5 });
+for (let i = 0; i < Number(phases); i++) {
+  await new Promise((r) => setTimeout(r, 20)); // the agent: no heavy slot
+  const slot = acquireSlotSync(dir, { n: Number(heavy), prefix: HEAVY_PREFIX, pollMs: 5, info: { phase: "gates" } });
+  appendFileSync(logFile, JSON.stringify({ start: t() }) + "\\n");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(holdMs));
+  appendFileSync(logFile, JSON.stringify({ end: t() }) + "\\n");
+  slot.release();
+}
+process.exit(0);
+`;
+
+test("processes holding build slots: at most N heavy phases at once, and every build finishes (no deadlock)", async (t) => {
+  const dir = tmp(t);
+  const script = join(dir, "build.mjs");
+  writeFileSync(script, BUILD_CHILD);
+  const logFile = join(dir, "log.jsonl");
+  writeFileSync(logFile, "");
+  const slots = join(dir, "slots");
+  // 4 builds, 3 build slots, 1 heavy slot, 3 heavy phases each
+  const children = Array.from({ length: 4 }, () => startChild(dir, script, [slots, "3", "1", "3", "40", logFile]));
+  const results = await Promise.all(children.map((c) => c.done));
+  assert.ok(results.every((r) => r.code === 0), JSON.stringify(results));
+  const events = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(events.filter((e) => e.start).length, 12);
+  const points = events.map((e) => (e.start ? [e.start, 1] : [e.end, -1])).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let holding = 0, most = 0;
+  for (const [, d] of points) most = Math.max(most, (holding += d));
+  assert.equal(most, 1);
+  assert.deepEqual(listSlots(slots, { prefix: HEAVY_PREFIX }), []);
+  assert.deepEqual(listSlots(slots), []);
+});

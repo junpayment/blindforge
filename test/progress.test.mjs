@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   appSettings, attemptHistory, attemptLabel, classify, estimate, fmt, lastRunActivity, NO_COLORS as c, pipeline, renderActivity,
-  renderEstimate, renderHistory, renderPipeline, renderQueue, stallLevel, stageMedians, timeline,
+  renderEstimate, renderHistory, renderPipeline, renderQueue, stageLabel, stallLevel, stageMedians, timeline,
 } from "../bin/progress.mjs";
 import { iso, judgedBuild, passingBuild, runningBuild } from "./fixtures.mjs";
 
@@ -245,4 +245,13 @@ test("attempts beyond maxAttempts: the label shows the extra ones, and the histo
   assert.equal(attemptLabel(2, { maxAttempts: 3, events: [] }), "2/3");
   assert.equal(attemptLabel(4, { maxAttempts: 3 }), "4/3+");
   assert.equal(attemptLabel(1, {}), "1/?");
+});
+
+test("stageLabel: short stage keys get readable names; a heavy-slot wait is not taken for a build-slot wait", () => {
+  assert.equal(stageLabel("waiting-slot"), "waiting for slot");
+  assert.equal(stageLabel("waiting-heavy"), "waiting (heavy)");
+  assert.equal(stageLabel("gates"), "gates");
+  assert.equal(stageLabel(undefined), "");
+  assert.deepEqual(classify("waiting for a heavy slot for gates (1 in use: #7 gates; at most 1 at once)"), {});
+  assert.deepEqual(classify("got heavy slot 1/1 for gates after waiting 2m"), {});
 });

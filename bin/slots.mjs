@@ -14,6 +14,21 @@
 //   and at least 1. The slots are shared by every app (there is one Docker VM); when apps disagree, a process uses the
 //   smallest N among its own and the ones recorded by the current holders.
 // - Off with BLINDFORGE_NO_SLOTS=1 or `maxParallelBuilds: 0`.
+//
+// Heavy slots: a second, independent limit on how many CPU-heavy phases (the gates, each holdout run, regress) run at
+// once on the machine, however many builds are in flight. The AI's own phases (agent, test writer, judge) mostly wait
+// on the model and are light on CPU, so they take none: builds overlap freely there and queue only for the heavy part.
+//
+//   state/slots/heavy-<k>  one file per held heavy slot, with the same record, lock, reaping and release as above
+//
+// - Taken right before the phase starts its time limit and stall watchdog, and given back as soon as it ends, so the
+//   wait counts toward neither. The wait blocks the process (the phases themselves are synchronous: spawnSync).
+// - N: the app's `maxHeavyPhases`; unset: maxParallelBuilds - 1 (at least 1) when maxParallelBuilds is set, else 2.
+//   One fewer than the builds lets one build's agent work while the others test, instead of every build loading the
+//   machine with browsers, app servers and compilers at once. Off with BLINDFORGE_NO_HEAVY_SLOTS=1 or `maxHeavyPhases: 0`.
+// - No deadlock: a process holds a heavy slot only while one phase runs, and that phase never waits for anything
+//   (no build slot, no merge lock, no second heavy slot), so every heavy slot comes back. A process waiting for a heavy
+//   slot may hold a build slot or the merge lock; nobody holding a heavy slot waits for those.
 
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -72,7 +87,10 @@ export function pidAlive(pid) {
   }
 }
 
-const slotFile = (dir, k) => join(dir, `slot-${k}`);
+// Which semaphore a file belongs to: build slots are slot-<k>, heavy slots heavy-<k>
+export const BUILD_PREFIX = "slot";
+export const HEAVY_PREFIX = "heavy";
+const slotFile = (dir, k, prefix = BUILD_PREFIX) => join(dir, `${prefix}-${k}`);
 
 function readJson(file) {
   try {
@@ -83,7 +101,7 @@ function readJson(file) {
 }
 
 // The held slots: [{ k, file, holder }] (holder is null for a file that can't be read)
-export function listSlots(dir) {
+export function listSlots(dir, { prefix = BUILD_PREFIX } = {}) {
   let names = [];
   try {
     names = readdirSync(dir);
@@ -91,7 +109,7 @@ export function listSlots(dir) {
     return [];
   }
   return names
-    .map((f) => f.match(/^slot-(\d+)$/))
+    .map((f) => { const m = f.match(/^([a-z]+)-(\d+)$/); return m && m[1] === prefix ? [f, m[2]] : null; })
     .filter(Boolean)
     .map((m) => ({ k: Number(m[1]), file: join(dir, m[0]), holder: readJson(join(dir, m[0])) }))
     .sort((a, b) => a.k - b.k);
@@ -131,9 +149,9 @@ function lock(dir, { pid, alive, now }) {
 const unlock = (dir) => rmSync(join(dir, LOCK), { force: true });
 
 // Remove the slots whose process is gone (and files nobody could read for a while). Call under the lock
-function reapLocked(dir, { alive, now }) {
+function reapLocked(dir, { alive, now, prefix }) {
   const reaped = [];
-  for (const s of listSlots(dir)) {
+  for (const s of listSlots(dir, { prefix })) {
     let dead;
     if (s.holder) dead = !alive(s.holder.pid);
     else {
@@ -154,13 +172,14 @@ function reapLocked(dir, { alive, now }) {
 // Try once to take a slot. n: this process's slot count.
 // Returns { slot: { k, file, n, info }, reaped } when it got one, or { slot: null, held: [holder], n, reaped } when all are taken
 // (or { slot: null, busy: true } when another process held the lock)
-export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAlive, now = Date.now } = {}) {
+// prefix: which semaphore (BUILD_PREFIX or HEAVY_PREFIX); they share the lock but count separately
+export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAlive, now = Date.now, prefix = BUILD_PREFIX } = {}) {
   if (!(Number.isInteger(n) && n >= 1)) throw new Error(`slot count must be a whole number of 1 or more (got ${n})`);
   mkdirSync(dir, { recursive: true });
-  if (!lock(dir, { pid, alive, now })) return { slot: null, busy: true, held: listSlots(dir).map((s) => s.holder).filter(Boolean), n, reaped: [] };
+  if (!lock(dir, { pid, alive, now })) return { slot: null, busy: true, held: listSlots(dir, { prefix }).map((s) => s.holder).filter(Boolean), n, reaped: [] };
   try {
-    const reaped = reapLocked(dir, { alive, now });
-    const held = listSlots(dir);
+    const reaped = reapLocked(dir, { alive, now, prefix });
+    const held = listSlots(dir, { prefix });
     // The smallest N among this process and the current holders (apps may disagree)
     const limit = Math.min(n, ...held.map((s) => s.holder?.n).filter((x) => Number.isInteger(x) && x >= 1));
     const holders = held.map((s) => s.holder).filter(Boolean);
@@ -170,12 +189,12 @@ export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAl
       if (taken.has(k)) continue;
       const record = { ...info, pid, n, startedAt: new Date(now()).toISOString() };
       try {
-        writeFileSync(slotFile(dir, k), JSON.stringify(record, null, 2), { flag: "wx" });
+        writeFileSync(slotFile(dir, k, prefix), JSON.stringify(record, null, 2), { flag: "wx" });
       } catch (e) {
         if (e.code === "EEXIST") continue;
         throw e;
       }
-      return { slot: { k, file: slotFile(dir, k), n: limit, info: record }, reaped, held: holders };
+      return { slot: { k, file: slotFile(dir, k, prefix), n: limit, info: record }, reaped, held: holders };
     }
   } finally {
     unlock(dir);
@@ -191,6 +210,19 @@ export function releaseSlot(slot, { pid = process.pid } = {}) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Blocks the whole process (no timers or I/O run meanwhile); for callers that are synchronous anyway
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// A slot just taken: given back when the process exits, or earlier with slot.release() (which also drops the exit hook)
+function keep(slot, pid) {
+  const onExit = () => releaseSlot(slot, { pid });
+  process.on("exit", onExit);
+  slot.release = () => {
+    process.removeListener("exit", onExit);
+    releaseSlot(slot, { pid });
+  };
+  return slot;
+}
 
 // Wait until a slot is free and take it. Gives it back when the process exits.
 //   onWait({ held, n, waitedMs, first }): called on the first wait and then every remindMs
@@ -199,7 +231,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 //            step (spawnSync) returns. A process killed by a signal leaves its file, and the next process reaps it
 export async function acquireSlot(dir, {
   n, info, pollMs = 10_000, remindMs = 5 * 60_000, onWait = () => {}, signals = true,
-  pid = process.pid, alive = pidAlive, now = Date.now,
+  pid = process.pid, alive = pidAlive, now = Date.now, prefix = BUILD_PREFIX,
 } = {}) {
   const started = now();
   let lastNote = null;
@@ -207,12 +239,8 @@ export async function acquireSlot(dir, {
   const handlers = {};
   try {
     for (;;) {
-      const r = tryAcquire(dir, { n, info, pid, alive, now });
-      if (r.slot) {
-        const slot = { ...r.slot, waitedMs: now() - started };
-        process.on("exit", () => releaseSlot(slot, { pid }));
-        return slot;
-      }
+      const r = tryAcquire(dir, { n, info, pid, alive, now, prefix });
+      if (r.slot) return keep({ ...r.slot, waitedMs: now() - started }, pid);
       if (!r.busy && (lastNote === null || now() - lastNote >= remindMs)) {
         if (signals && lastNote === null) {
           for (const [sig, code] of Object.entries(exitOn)) {
@@ -228,4 +256,47 @@ export async function acquireSlot(dir, {
   } finally {
     for (const [sig, h] of Object.entries(handlers)) process.removeListener(sig, h);
   }
+}
+
+// acquireSlot for synchronous callers: blocks the process while it waits (polling with a blocking sleep).
+// It installs no signal handlers (none could run while the process is blocked), so Ctrl+C / SIGTERM end the process
+// as usual; a slot left behind by a killed process is reaped by the next process that looks
+export function acquireSlotSync(dir, {
+  n, info, pollMs = 10_000, remindMs = 5 * 60_000, onWait = () => {},
+  pid = process.pid, alive = pidAlive, now = Date.now, prefix = BUILD_PREFIX,
+} = {}) {
+  const started = now();
+  let lastNote = null;
+  for (;;) {
+    const r = tryAcquire(dir, { n, info, pid, alive, now, prefix });
+    if (r.slot) return keep({ ...r.slot, waitedMs: now() - started }, pid);
+    if (!r.busy && (lastNote === null || now() - lastNote >= remindMs)) {
+      onWait({ held: r.held, n: r.n, waitedMs: now() - started, first: lastNote === null });
+      lastNote = now();
+    }
+    sleepSync(r.busy ? Math.min(pollMs, 50) : pollMs);
+  }
+}
+
+// ---- Heavy slots (see the top of this file) ----
+
+export const DEFAULT_HEAVY_PHASES = 2;
+
+// Are heavy slots off for this app? (BLINDFORGE_NO_HEAVY_SLOTS=1 or maxHeavyPhases: 0)
+export function heavyDisabled(app, env = process.env) {
+  if (env.BLINDFORGE_NO_HEAVY_SLOTS && env.BLINDFORGE_NO_HEAVY_SLOTS !== "0") return true;
+  return app?.maxHeavyPhases === 0 || app?.maxHeavyPhases === false;
+}
+
+// How many heavy phases may run at once: maxHeavyPhases, else maxParallelBuilds - 1 (at least 1) when that is set
+// (and not 0), else DEFAULT_HEAVY_PHASES. Never asks Docker
+export function heavyCount(app) {
+  const set = app?.maxHeavyPhases;
+  if (set !== undefined && set !== null && set !== false) {
+    if (!Number.isInteger(set) || set < 0) throw new Error(`maxHeavyPhases must be a whole number of 0 or more (got ${set})`);
+    if (set > 0) return set;
+  }
+  const builds = app?.maxParallelBuilds;
+  if (Number.isInteger(builds) && builds > 0) return Math.max(1, builds - 1);
+  return DEFAULT_HEAVY_PHASES;
 }

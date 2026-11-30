@@ -29,6 +29,11 @@ export function phaseOf(m) {
   return null;
 }
 
+// Lines about waiting for a machine-wide slot (bin/slots.mjs): a build slot before the run starts, a heavy slot before
+// the gates / a holdout run / regress. They end whatever phase came before, and the phase they wait for starts with its
+// own line once the slot is held, so the wait counts toward no phase
+export const isWaitLine = (m) => /^(waiting for a (free build|heavy) slot|still waiting for a (build|heavy) slot|got (build|heavy) slot )/.test(m);
+
 // Lines logged in the middle of a phase that is retried or carries on (they don't end it)
 const CONTINUES = [/Retrying$/, /^Docker could not run the container/, /^flaky: /, /^gh .* failed \(\d+\/\d+\)/];
 
@@ -70,11 +75,14 @@ export function errorCause(m) {
   return "other";
 }
 
+const waitMs = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+
 // One run file → a normalized run
 //   attempts: implementation attempts ({ n, kind: agent|score, start, outcome: passed|failed|stopped|open, cause, incidents })
 //   phases:   [{ phase, start, end }]   (end null while it's still going)
 //   judges:   [{ at, test, implementation, spec, unsure }]
 //   extensions: attempts granted beyond maxAttempts because the run was still improving
+//   slotWaitMs / heavyWaitMs: time waited for a build slot / heavy slots, in total (from the run file; 0 if it never waited)
 //   humanStops: [{ at, kind }], incidents: [{ at, kind: infra|stall|flaky }], mergedAt, stopped: infra|stall|other|null
 export function parseRun(raw) {
   const events = Array.isArray(raw?.events) ? raw.events : [];
@@ -86,6 +94,7 @@ export function parseRun(raw) {
     startedAt: ms(raw?.startedAt) ?? ms(events[0]?.at),
     finishedAt, done: raw?.stage === "done" || finishedAt !== null, result: raw?.result ?? null,
     attempts: [], phases: [], judges: [], humanStops: [], incidents: [], mergedAt: null, stopped: null, extensions: 0,
+    slotWaitMs: waitMs(raw?.slotWaitMs), heavyWaitMs: waitMs(raw?.heavyWaitMs),
   };
   let phase = null;
   let attempt = null;
@@ -105,7 +114,7 @@ export function parseRun(raw) {
       close(at);
       phase = { phase: p, start: at, end: null };
       run.phases.push(phase);
-    } else if (!CONTINUES.some((r) => r.test(m))) {
+    } else if (isWaitLine(m) || !CONTINUES.some((r) => r.test(m))) {
       close(at);
     }
 
@@ -246,6 +255,13 @@ export function computeStats(rawRuns, { app, since, now = Date.now(), issueInfo 
   const waitKinds = {};
   for (const w of waits) waitKinds[w.kind] = (waitKinds[w.kind] ?? 0) + 1;
 
+  // Slot waits: every run of the app that started in the window (regress waits too)
+  const appRuns = runs.filter((r) => inWindow(r.startedAt));
+  const slotWaits = (key) => {
+    const ds = appRuns.map((r) => r[key]).filter((d) => d > 0);
+    return { runs: ds.length, totalMs: sum(ds), medianMs: median(ds) };
+  };
+
   const stopped = { infra: windowRuns.filter((r) => r.stopped === "infra").length, stall: windowRuns.filter((r) => r.stopped === "stall").length };
 
   return {
@@ -263,6 +279,7 @@ export function computeStats(rawRuns, { app, since, now = Date.now(), issueInfo 
     phases,
     humanWait: { count: waits.length, closed: closedWaits.length, totalMs: sum(closedWaits), medianMs: median(closedWaits), open: openWaits.length, openMs: sum(openWaits.map((w) => w.ms)), byKind: waitKinds },
     stoppedByInfra: { runs: stopped.infra + stopped.stall, ...stopped },
+    slotWait: { build: slotWaits("slotWaitMs"), heavy: slotWaits("heavyWaitMs") },
     issues: [...merged, ...open].map(({ waits: _w, ...i }) => ({ ...i, firstStart: new Date(i.firstStart).toISOString(), mergedAt: i.mergedAt !== null ? new Date(i.mergedAt).toISOString() : null })),
   };
 }
@@ -316,6 +333,11 @@ export function renderStats(s) {
   if (kinds) row("止まった理由", kinds);
   head("7. インフラで止まった run");
   row("件数", `${s.stoppedByInfra.runs}  (インフラ ${s.stoppedByInfra.infra} / 無応答 ${s.stoppedByInfra.stall})`);
+  head("8. スロット待ち（合計 / 中央値 / 待った run 数。フェーズの時間には入らない）");
+  for (const [k, name] of [["build", "build スロット"], ["heavy", "heavy スロット"]]) {
+    const x = s.slotWait?.[k] ?? { runs: 0, totalMs: 0, medianMs: null };
+    row(name, `${dur(x.totalMs)} / ${dur(x.medianMs)} / ${x.runs}`);
+  }
   return rows.join("\n");
 }
 
