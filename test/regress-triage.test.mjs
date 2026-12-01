@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   DEFAULT_TRIAGE_MAX_IDS, decideTriage, fixOutcome, groupBySpec, parseRecentLog, proposedSpecFile, regressionIssue, regressNote, runTriage, sortVerdicts,
-  citesSpec, guardUnimplemented, ignoredLines, specsOf, sweepNote, testCauses, triageFixOwners, unimplementedNote, unimplementedWriterNote, triageBatches, triageNames, triageRows, triageSettings, triageTable, unresolvedIds, withSwept,
+  citesSpec, existingIssueOf, groupByCause, knownCausesNote, mainSpec, matchExisting, normalizeCause, regressionCauses, regressionComment, guardUnimplemented, ignoredLines, specsOf, sweepNote, testCauses, triageFixOwners, unimplementedNote, unimplementedWriterNote, triageBatches, triageNames, triageRows, triageSettings, triageTable, unresolvedIds, withSwept,
 } from "../bin/regress-triage.mjs";
 
 const spec = (rows) => ["# Spec", "", "## Acceptance criteria", "", "| ID | Criterion |", "| --- | --- |", ...rows.map((id) => `| ${id} | something |`)].join("\n");
@@ -181,18 +181,19 @@ test("unresolvedIds and triageNames", () => {
 
 // A stub judge per batch, and recorders for every effect
 function harness(verdicts, { rerun = (ids) => ids.map((id) => ({ id, status: "passed" })), fixOk = true, swept = null } = {}) {
-  const calls = { judge: [], fix: [], rerun: [], issues: [], specs: [] };
+  const calls = { judge: [], fix: [], rerun: [], issues: [], comments: [], specs: [] };
   let issueNo = 100;
   return {
     calls,
     deps: {
-      judge: (batch, n) => { calls.judge.push({ ids: batch.ids, n }); return verdicts(batch, n); },
+      judge: (batch, n, opts) => { calls.judge.push({ ids: batch.ids, n, causes: opts?.causes ?? [] }); return verdicts(batch, n); },
       fixTests: (items, { n, causes }) => {
         calls.fix.push({ ids: items.map((x) => x.id), n, ...(swept ? { causes } : {}) });
         return swept ? { ok: fixOk, swept: swept(items, n) } : fixOk;
       },
       rerun: (ids) => { calls.rerun.push(ids); return rerun(ids); },
       openIssue: (x) => { calls.issues.push(x); return ++issueNo; },
+      commentIssue: (x) => { calls.comments.push(x); return x.issue; },
       proposeSpec: ({ items, n }) => { calls.specs.push({ ids: items.map((x) => x.id), n }); return `https://example.test/spec/${n}`; },
     },
   };
@@ -429,4 +430,138 @@ test("triageFixOwners: regress fix PRs whose findings or causes cite an unimplem
   ];
   assert.deepEqual([...triageFixOwners(prs, unimpl)].sort(), [["A5", 45], ["A6", 45], ["A7", 45], ["C4", 45]]);
   assert.equal(triageFixOwners(prs, []).size, 0);
+});
+
+test("normalizeCause and existingIssueOf", () => {
+  assert.equal(normalizeCause("  The preset list  hides 2 presets. "), "the preset list hides 2 presets");
+  assert.equal(normalizeCause("The \"Preset\" list hides 2 presets"), normalizeCause("the preset list hides 2 presets!"));
+  assert.equal(existingIssueOf({ existingIssue: 12 }), 12);
+  assert.equal(existingIssueOf({ existingIssue: "#12" }), 12);
+  assert.equal(existingIssueOf({ existingIssue: "twelve" }), null);
+  assert.equal(existingIssueOf({}), null);
+});
+
+const many = [
+  { file: "001-sign-in.md", text: spec(["A1", "A2", "A3"]) },
+  { file: "003-history.md", text: spec(["C1", "C2"]) },
+  { file: "007-presets.md", text: spec(["P1"]) },
+];
+const manyOf = new Map([["A1", "specs/001-sign-in.md"], ["A2", "specs/001-sign-in.md"], ["C1", "specs/003-history.md"], ["C2", "specs/003-history.md"], ["P1", "specs/007-presets.md"]]);
+const files = many.map((s) => `specs/${s.file}`);
+
+test("groupByCause: one group per cause across specs, verdicts without a cause per spec", () => {
+  const items = [
+    { id: "A1", cause: "The preset list hides 2 presets.", toImplementer: "Required (spec 007 P1): every preset is listed." },
+    { id: "C1", cause: "the preset list hides 2 presets", toImplementer: "Required (spec 003 C1): x." },
+    { id: "P1", cause: "the preset list  hides 2 presets", toImplementer: "Required (spec 007 P1): every preset is listed." },
+    { id: "A2", cause: "the timer does not start", existingIssue: "#40" },
+    { id: "C2", toImplementer: "Steps: e." },
+  ];
+  const groups = groupByCause(items, manyOf, { specFiles: files });
+  assert.deepEqual(groups.map((g) => g.ids), [["A1", "C1", "P1"], ["A2"], ["C2"]]);
+  assert.equal(groups[0].cause, "The preset list hides 2 presets.");
+  assert.deepEqual(groups[0].specs, ["specs/001-sign-in.md", "specs/003-history.md", "specs/007-presets.md"]);
+  assert.equal(groups[0].spec, "specs/007-presets.md");
+  assert.equal(groups[1].existingIssue, 40);
+  assert.equal(groups[2].cause, "");
+  assert.equal(groups[2].spec, "specs/003-history.md");
+});
+
+test("mainSpec: most cited, newest on a tie, else the spec most IDs belong to", () => {
+  const cite = (id, text) => ({ id, toImplementer: text });
+  assert.equal(mainSpec([cite("A1", "spec 001"), cite("A2", "spec 003"), cite("C1", "spec 003")], manyOf, files), "specs/003-history.md");
+  assert.equal(mainSpec([cite("A1", "spec 001"), cite("C1", "Spec 007")], manyOf, files), "specs/007-presets.md");
+  assert.equal(mainSpec([cite("A1", "x"), cite("A2", "y"), cite("C1", "z")], manyOf, files), "specs/001-sign-in.md");
+  assert.equal(mainSpec([cite("A1", "x"), cite("C1", "z")], manyOf, files), "specs/003-history.md");
+  assert.equal(mainSpec([cite("Z9", "x")], new Map(), []), null);
+});
+
+test("regressionIssue for a cause: title from the cause, Cause/IDs/specs lines, spec line first", () => {
+  const group = groupByCause([
+    { id: "A1", cause: "the preset list hides 2 presets", toImplementer: "Steps: open presets. Required (spec 007 P1): all.", suspect: "specs/007-presets.md" },
+    { id: "C1", cause: "the preset list hides 2 presets", toImplementer: "Steps: b." },
+  ], manyOf, { specFiles: files })[0];
+  const { title, body } = regressionIssue(group, { sha: "abc", base: "main", regressIssue: 5, mark: "<!-- m -->" });
+  assert.equal(title, "regression on main: the preset list hides 2 presets");
+  assert.equal(body.split("\n")[0], "spec: specs/007-presets.md");
+  assert.match(body, /^Cause: the preset list hides 2 presets$/m);
+  assert.match(body, /^IDs: A1, C1$/m);
+  assert.match(body, /^Specs of these tests: specs\/001-sign-in.md, specs\/003-history.md$/m);
+  assert.match(body, /- \*\*C1\*\*: Steps: b\./);
+  const long = regressionIssue({ ...group, cause: "x".repeat(200) }, { sha: "a", base: "main" });
+  assert.ok(long.title.length <= "regression on main: ".length + 90);
+  assert.match(long.title, /…$/);
+});
+
+test("regressionCauses and matchExisting: the Cause line, a cause-like title, the judge's existingIssue", () => {
+  const existing = regressionCauses([
+    { number: 12, title: "regression on main: specs/001-sign-in.md", body: "<!-- m -->\nIDs: A1" },
+    { number: 15, title: "regression on main: the preset list hides 2…", body: "<!-- m -->\nCause: The preset list hides 2 presets.\nIDs: P1" },
+    { number: 18, title: "regression on main: the timer does not start", body: "<!-- m -->\nIDs: B1" },
+    { number: 20, title: "regression on main: other", body: "no mark" },
+  ], { mark: "<!-- m -->" });
+  assert.deepEqual(existing, [
+    { issue: 12, title: "regression on main: specs/001-sign-in.md", cause: "" },
+    { issue: 15, title: "regression on main: the preset list hides 2…", cause: "The preset list hides 2 presets." },
+    { issue: 18, title: "regression on main: the timer does not start", cause: "the timer does not start" },
+  ]);
+  assert.equal(matchExisting({ cause: "the preset list hides 2 presets" }, existing), 15);
+  assert.equal(matchExisting({ cause: "The timer does not start." }, existing), 18);
+  assert.equal(matchExisting({ cause: "something else" }, existing), null);
+  assert.equal(matchExisting({ cause: "something else", existingIssue: 12 }, existing), 12);
+  assert.equal(matchExisting({ cause: "something else", existingIssue: 99 }, existing), null);
+  assert.equal(matchExisting({ cause: "" }, existing), null);
+});
+
+test("regressionComment: an IDs line the known-regressions reader picks up", () => {
+  const { body } = regressionComment({ cause: "c", ids: ["A1", "C1"], specs: ["specs/001-sign-in.md"], items: [{ id: "A1", toImplementer: "Steps: a." }, { id: "C1" }] }, { sha: "abc", base: "main", regressIssue: 5 });
+  assert.match(body, /^IDs: A1, C1$/m);
+  assert.match(body, /same cause \(c\)/);
+  assert.match(body, /Found by the regression run in #5\./);
+});
+
+test("knownCausesNote: open issues and this run's causes, or nothing", () => {
+  assert.equal(knownCausesNote([], []), "");
+  const note = knownCausesNote([{ issue: 15, title: "t", cause: "the preset list hides 2 presets" }, { issue: 12, title: "regression on main: specs/001-sign-in.md", cause: "" }], ["The preset list hides 2 presets.", "the timer does not start"]);
+  assert.match(note, /## Regressions already filed/);
+  assert.match(note, /- #15: the preset list hides 2 presets/);
+  assert.match(note, /- #12: regression on main: specs\/001-sign-in.md \(no cause recorded\)/);
+  assert.match(note, /- \(this run\) the timer does not start/);
+  assert.doesNotMatch(note, /\(this run\) The preset/);
+  assert.match(note, /existingIssue/);
+});
+
+test("runTriage: one issue per cause across specs, IDs of a filed cause added to the open issue", () => {
+  const ids = ["A1", "A2", "C1", "C2", "P1"];
+  const table = {
+    A1: { verdict: "implementation", cause: "the preset list hides 2 presets", toImplementer: "Required (spec 007 P1): all presets." },
+    C1: { verdict: "implementation", cause: "The preset list hides 2 presets.", toImplementer: "Steps: c." },
+    P1: { verdict: "implementation", cause: "the preset list hides 2 presets", toImplementer: "Steps: p." },
+    A2: { verdict: "implementation", cause: "the timer does not start", toImplementer: "Steps: t." },
+    C2: { verdict: "implementation", cause: "history shows no runs", existingIssue: 30, toImplementer: "Steps: h." },
+  };
+  const { calls, deps } = harness((batch) => ({ ids: batch.ids.map((id) => ({ id, ...table[id] })) }));
+  const lines = [];
+  const out = runTriage({
+    ids, specOf: manyOf, ...deps, specFiles: files, log: (l) => lines.push(l),
+    existing: [{ issue: 18, title: "regression on main: the timer does not start", cause: "the timer does not start" }, { issue: 30, title: "regression on main: x", cause: "x" }],
+    issueContext: { sha: "abc", base: "main", regressIssue: 5 },
+  });
+  assert.deepEqual(calls.issues.map((i) => [i.title, i.spec, i.ids]), [["regression on main: the preset list hides 2 presets", "specs/007-presets.md", ["A1", "C1", "P1"]]]);
+  assert.deepEqual(calls.comments.map((c) => [c.issue, c.ids]), [[18, ["A2"]], [30, ["C2"]]]);
+  assert.match(calls.comments[0].body, /^IDs: A2$/m);
+  assert.deepEqual(Object.fromEntries(out.issues), { A1: 101, C1: 101, P1: 101, A2: 18, C2: 30 });
+  assert.ok(lines.includes("regress triage: regression #101 (cause: the preset list hides 2 presets): A1, C1, P1"));
+  assert.ok(lines.includes("regress triage: added IDs to existing #18 (cause: the timer does not start): A2"));
+  assert.match(out.rows.find((r) => r.id === "A2").outcome, /regression: #18 \(added to the open issue with the same cause\)/);
+});
+
+test("runTriage: later batches get the implementation causes of earlier ones", () => {
+  const ids = Array.from({ length: 20 }, (_, i) => `B${i + 1}`);
+  const specOf = specsOf(ids, [], specs);
+  const { calls, deps } = harness((batch) => ({ ids: batch.ids.map((id) => ({ id, verdict: "implementation", cause: "the timer does not start", toImplementer: "x" })) }));
+  runTriage({ ids, specOf, ...deps });
+  assert.deepEqual(calls.judge.map((j) => j.causes), [[], ["the timer does not start"]]);
+  assert.equal(calls.issues.length, 1);
+  assert.equal(calls.issues[0].ids.length, 20);
 });

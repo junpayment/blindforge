@@ -8,8 +8,11 @@
 //   test            the test writer fixes the tests (the same path as a build's judge fix), then those IDs run once more.
 //                   The judge names the cause (the spec change that made them outdated), and the writer sweeps the whole
 //                   suite for other tests outdated by the same cause; those run once more too (testCauses, sweepNote)
-//   implementation  one app issue per spec ("spec: specs/<file>.md" on top, the IDs, the judge's behaviour-level hints,
-//                   the change it suspects). Not built automatically
+//   implementation  one app issue per cause: the judge names the bug in one user-visible sentence ("cause"), and every
+//                   ID with the same cause goes into one issue ("spec: specs/<file>.md" on top for the most relevant
+//                   spec, the IDs, the specs involved, the judge's behaviour-level hints, the change it suspects). When
+//                   an open regression issue already has that cause (or the judge names it in "existingIssue"), its
+//                   IDs are added to it in a comment instead. Not built automatically
 //   spec            a spec PR with the judge's corrected spec, left for a human to merge
 //   unsure          stays in the regress issue with the judge's question
 //
@@ -183,7 +186,7 @@ export function regressNote({ sha, base, commits = [], since = null }) {
     `This is not a build. There is no implementation in flight: \`/impl/\` is the base branch \`${base}\` at \`${sha}\`, and these tests fail there in a regression run of every hidden test. Ignore "the spec for this issue" above: each failing ID belongs to its own spec under \`/impl/specs/\`. Read every spec that touches it, especially later specs with a table of changes to earlier criteria.`,
     "",
     "- `test`: the test doesn't check what the specs say **now**. Most often an older test that a later spec made outdated, or a test-procedure bug. In `toWriter`, quote the current spec text and name the spec that changed the criterion. Give the `cause` (the same sentence for every ID outdated by the same change): the run may have stopped before other tests outdated by it ran, and the test writer looks for them too.",
-    "- `implementation` means a **regression on the base branch**: the specs are clear and the app no longer does what they say. The `toImplementer` hint is the same behaviour-level hint as always, and becomes an issue for a later build. Also add `\"suspect\"` to that ID: which recent change most likely caused it, as a spec file and/or a commit or PR from the list below (or \"unknown\").",
+    "- `implementation` means a **regression on the base branch**: the specs are clear and the app no longer does what they say. The `toImplementer` hint is the same behaviour-level hint as always, and becomes an issue for a later build. Also add `\"suspect\"` to that ID: which recent change most likely caused it, as a spec file and/or a commit or PR from the list below (or \"unknown\"). And add `\"cause\"`: one short sentence naming what the app does wrong, as a user sees it (e.g. \"the preset list hides 2 of the presets\"). One bug often breaks tests of several specs: give every ID broken by the same bug the same `cause`, word for word, whatever spec it belongs to, because blindforge files one issue per cause. If it is a bug listed under \"Regressions already filed\" (if that section is below), copy that cause exactly, and add `\"existingIssue\": <number>` for an open issue.",
     "- `spec`: as usual. Write the corrected spec to `/out/spec.md` only for **one** spec file per call, and name that file at the top level of verdict.json: `\"specFile\": \"specs/<file>.md\"`.",
     "- `/out/history.md` says which run this is. There are no earlier attempts.",
     "",
@@ -216,7 +219,7 @@ export function citesSpec(text, spec) {
 export const citedUnimplemented = (text, unimplemented) => (unimplemented ?? []).find((s) => citesSpec(text, s)) ?? null;
 
 // What a verdict rests on: a test verdict's cause, an implementation verdict's suspect and hint
-const groundsOf = (x, verdict) => verdict === "test" ? x?.cause : [x?.suspect, x?.toImplementer].filter((v) => typeof v === "string").join("\n");
+const groundsOf = (x, verdict) => verdict === "test" ? x?.cause : [x?.suspect, x?.toImplementer, x?.cause].filter((v) => typeof v === "string").join("\n");
 
 // Drop the test and implementation verdicts that rest on an unimplemented spec: they become `unsure`, with a question
 // for a human. Returns { sorted, ignored: [{ spec, ids }] } (ignored in spec order)
@@ -311,33 +314,167 @@ export function groupBySpec(items, specOf) {
     .map(([spec, xs]) => ({ spec, ids: xs.map((x) => x.id), items: xs }));
 }
 
-export const regressionTitle = (spec, base = "main") => `regression on ${base}: ${spec ?? "acceptance tests of an unknown spec"}`;
+// ---- One issue per cause ----
+// One bug in the app often breaks tests of many older specs. Filed per spec, that was one issue (and one build) per
+// spec for the same fix. So the judge names the bug of every `implementation` verdict ("cause": one user-visible
+// sentence, the same words for every ID with the same bug), and the IDs are grouped by it: one issue per cause, or a
+// comment on the open regression issue that already has it.
 
-// The app issue for the regressions of one spec. The hints are scrubbed of anything that looks like test code, as
-// they are for the implementer in a build. Returns { title, body, dropped: [{ id, sentence }] }
-export function regressionIssue({ spec, items }, { sha, base, regressIssue, mark = "" } = {}) {
-  const dropped = [];
-  const hint = (x) => {
+// The judge's cause of an implementation verdict, whitespace collapsed, at most 300 characters. "" when it gave none
+export const implCause = (x) => typeof x?.cause === "string" ? x.cause.replace(/\s+/g, " ").trim().slice(0, 300) : "";
+
+// The cause in the form two causes are compared in: lower case, quotes and trailing punctuation dropped, spaces collapsed
+export const normalizeCause = (s) => String(s ?? "").toLowerCase().replace(/[`"'“”‘’]/g, "").replace(/\s+/g, " ").trim().replace(/[\s.。!！]+$/, "");
+
+// The issue number the judge names in "existingIssue" (12, "12" or "#12"), or null
+export function existingIssueOf(x) {
+  const m = String(x?.existingIssue ?? "").trim().match(/^#?(\d+)$/);
+  return m ? Number(m[1]) : null;
+}
+
+const specNum = (file) => String(file ?? "").replace(/^specs\//, "").match(/^(\d+)/)?.[1] ?? null;
+const newestFirst = (a, b) => Number(specNum(b) ?? -1) - Number(specNum(a) ?? -1) || String(b).localeCompare(String(a), "en", { numeric: true });
+
+// The spec a cause's issue is for (its "spec:" line, so `blindforge build` can take it): the spec the judge's hints
+// and cause cite most, the newest on a tie (a later spec states the behaviour as it is now); without any citation, the
+// spec most of the IDs belong to, again the newest on a tie. candidates: spec files ("specs/<file>.md"). null when none
+export function mainSpec(items, specOf, candidates = []) {
+  const files = [...new Set([...(candidates ?? []), ...items.map((x) => specOf.get(x.id)).filter(Boolean)])];
+  const score = (count) => files.map((f) => [f, count(f)]).filter(([, n]) => n > 0)
+    .sort(([a, n], [b, m]) => m - n || newestFirst(a, b))[0]?.[0] ?? null;
+  const cited = score((f) => items.filter((x) => citesSpec([x.toImplementer, x.cause].filter((v) => typeof v === "string").join("\n"), { file: f, num: specNum(f) })).length);
+  return cited ?? score((f) => items.filter((x) => specOf.get(x.id) === f).length);
+}
+
+// The implementation verdicts grouped by cause: [{ key, cause, spec, specs, ids, items, existingIssue }], in the order
+// the causes first appear. Verdicts without a cause are grouped by spec, as before (cause ""). existingIssue: the
+// issue most of the group's verdicts name in "existingIssue", or null
+export function groupByCause(items, specOf, { specFiles = [] } = {}) {
+  const groups = new Map();
+  for (const x of items ?? []) {
+    const cause = implCause(x);
+    const key = cause ? `cause:${normalizeCause(cause)}` : `spec:${specOf.get(x.id) ?? ""}`;
+    if (!groups.has(key)) groups.set(key, { key, cause, items: [] });
+    groups.get(key).items.push(x);
+  }
+  return [...groups.values()].map((g) => {
+    const specs = [...new Set(g.items.map((x) => specOf.get(x.id)).filter(Boolean))].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+    const named = new Map();
+    for (const x of g.items) { const n = existingIssueOf(x); if (n) named.set(n, (named.get(n) ?? 0) + 1); }
+    const existingIssue = [...named].sort(([a, n], [b, m]) => m - n || a - b)[0]?.[0] ?? null;
+    const spec = g.cause ? mainSpec(g.items, specOf, specFiles) : (specOf.get(g.items[0].id) ?? null);
+    return { key: g.key, cause: g.cause, spec, specs, ids: g.items.map((x) => x.id), items: g.items, existingIssue };
+  });
+}
+
+export const TITLE_CAUSE_MAX = 90;
+const truncate = (s, max) => s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`;
+
+// A cause's issue title, or the per-spec one when the judge gave no cause
+export function regressionTitle(specOrGroup, base = "main") {
+  const g = typeof specOrGroup === "object" && specOrGroup !== null ? specOrGroup : { spec: specOrGroup };
+  if (g.cause) return `regression on ${base}: ${truncate(g.cause, TITLE_CAUSE_MAX)}`;
+  return `regression on ${base}: ${g.spec ?? "acceptance tests of an unknown spec"}`;
+}
+
+// The hints, scrubbed of anything that looks like test code (as they are for the implementer in a build)
+function hintLines(items, dropped) {
+  return items.map((x) => {
     const { text, dropped: d } = scrubHint(x.toImplementer);
     for (const sentence of d) dropped.push({ id: x.id, sentence });
-    return text || "(the judge gave no usable hint)";
-  };
+    return `- **${x.id}**: ${text || "(the judge gave no usable hint)"}`;
+  });
+}
+
+const suspectLine = (items) => {
   const suspects = [...new Set(items.map((x) => String(x.suspect ?? "").trim()).filter((s) => s && !/^unknown$/i.test(s)))];
+  return suspects.length ? `Suspected cause: ${suspects.join("; ")}` : "Suspected cause: unknown";
+};
+
+// The app issue for one group of regressions (groupByCause, or { spec, items } of groupBySpec).
+// Returns { title, body, dropped: [{ id, sentence }] }
+export function regressionIssue(group, { sha, base, regressIssue, mark = "" } = {}) {
+  const { spec, items, cause = "" } = group;
+  const specs = group.specs ?? [];
+  const dropped = [];
   const body = [
     ...(mark ? [mark] : []),
     `🔁 A regression run found these acceptance tests failing on \`${base}\` at \`${sha}\`, and the judge traced them to the implementation: the specs are clear, and the app no longer does what they say.`,
     "",
+    ...(cause ? [`Cause: ${cause}`, ""] : []),
     `IDs: ${items.map((x) => x.id).join(", ")}`,
+    ...(specs.length > 1 || (specs.length === 1 && specs[0] !== spec) ? ["", `Specs of these tests: ${specs.join(", ")}`] : []),
     "",
     "What to fix (what a user does, what happens now, what the spec requires, where to look):",
     "",
-    ...items.map((x) => `- **${x.id}**: ${hint(x)}`),
+    ...hintLines(items, dropped),
     "",
-    suspects.length ? `Suspected cause: ${suspects.join("; ")}` : "Suspected cause: unknown",
+    suspectLine(items),
     ...(regressIssue ? ["", `Found by the regression run in #${regressIssue}.`] : []),
   ].join("\n");
   const guess = spec ? { file: spec, why: "" } : { file: null, why: "the judge's failing IDs belong to no spec it could find" };
-  return { title: regressionTitle(spec, base), body: withSpecLine(body, guess), dropped };
+  return { title: regressionTitle(group, base), body: withSpecLine(body, guess), dropped };
+}
+
+// The comment that adds a group's IDs to an open regression issue with the same cause. Its `IDs:` line is what the
+// known-regressions reader (test-owners.mjs regressionIds) picks up. Returns { body, dropped }
+export function regressionComment(group, { sha, base, regressIssue } = {}) {
+  const dropped = [];
+  const body = [
+    `🔁 Another regression run on \`${base}\` at \`${sha}\` found more acceptance tests failing with the same cause${group.cause ? ` (${group.cause})` : ""}.`,
+    "",
+    `IDs: ${group.ids.join(", ")}`,
+    ...(group.specs?.length ? ["", `Specs of these tests: ${group.specs.join(", ")}`] : []),
+    "",
+    ...hintLines(group.items, dropped),
+    "",
+    suspectLine(group.items),
+    ...(regressIssue ? ["", `Found by the regression run in #${regressIssue}.`] : []),
+  ].join("\n");
+  return { body, dropped };
+}
+
+// The cause of each open regression issue blindforge filed: the body's "Cause:" line, or the title after "regression on
+// <base>: " when that isn't a spec file (older issues, filed per spec, have none). issues: gh's issue list
+// ([{ number, title, body }]). Returns [{ issue, title, cause }] (cause "" when unknown), lowest number first
+export function regressionCauses(issues, { mark = "" } = {}) {
+  return (issues ?? [])
+    .filter((i) => String(i?.title ?? "").startsWith("regression on ") && (!mark || String(i?.body ?? "").includes(mark)))
+    .map((i) => {
+      const title = String(i.title);
+      const line = String(i.body ?? "").split("\n").map((l) => l.match(/^Cause:\s*(.+)$/)?.[1]).find(Boolean);
+      const fromTitle = title.replace(/^regression on [^:]+:\s*/, "");
+      const cause = (line ?? (/^specs\/|^acceptance tests of an unknown spec$|…$/.test(fromTitle) ? "" : fromTitle)).trim();
+      return { issue: Number(i.number), title, cause };
+    })
+    .filter((r) => Number.isInteger(r.issue) && r.issue > 0)
+    .sort((a, b) => a.issue - b.issue);
+}
+
+// The open regression issue a group belongs to: the one the judge names (if it is an open regression issue), else the
+// one whose cause matches exactly once normalized. existing: regressionCauses. Returns its number, or null
+export function matchExisting(group, existing) {
+  const list = existing ?? [];
+  if (group.existingIssue && list.some((e) => e.issue === group.existingIssue)) return group.existingIssue;
+  if (!group.cause) return null;
+  const want = normalizeCause(group.cause);
+  return list.find((e) => e.cause && normalizeCause(e.cause) === want)?.issue ?? null;
+}
+
+// The judge's block (appended to the regress note): the causes already filed, as open issues or by earlier batches of
+// this run, so it reuses their words. existing: regressionCauses; causes: strings. "" when there are none
+export function knownCausesNote(existing, causes = []) {
+  const filed = (existing ?? []).filter((e) => e.cause || e.title);
+  const fresh = [...new Set(causes ?? [])].filter((c) => c && !filed.some((e) => normalizeCause(e.cause) === normalizeCause(c)));
+  if (!filed.length && !fresh.length) return "";
+  return [
+    "## Regressions already filed",
+    "",
+    "Before you write the `cause` of an `implementation` verdict, check these. When the failure is the same bug, copy its cause word for word (and for an open issue, add `\"existingIssue\": <number>`), so the IDs are added to it instead of a new issue being filed for the same fix:",
+    "",
+    ...filed.map((e) => `- #${e.issue}: ${e.cause ? e.cause : `${e.title} (no cause recorded)`}`),
+    ...fresh.map((c) => `- (this run) ${c}`),
+  ].join("\n");
 }
 
 const cell = (s) => String(s ?? "").replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
@@ -362,9 +499,9 @@ export function triageTable(rows, { skip } = {}) {
 }
 
 // The table's rows from what happened. sorted: the merged sortVerdicts of every batch.
-// testResults: Map<id, "passes" | "fails" | "not-fixed">; issues: Map<id, number>; specPrs: Map<id, url>
+// testResults: Map<id, "passes" | "fails" | "not-fixed">; issues: Map<id, number>; added: IDs commented onto an open issue; specPrs: Map<id, url>
 // swept: IDs the writer updated for the same causes (their result is in testResults too)
-export function triageRows({ sorted, specOf, testResults = new Map(), issues = new Map(), specPrs = new Map(), swept = [] }) {
+export function triageRows({ sorted, specOf, testResults = new Map(), issues = new Map(), added = new Set(), specPrs = new Map(), swept = [] }) {
   const rows = [];
   const spec = (id) => specOf.get(id) ?? null;
   for (const x of sorted.test) {
@@ -374,7 +511,7 @@ export function triageRows({ sorted, specOf, testResults = new Map(), issues = n
   }
   for (const x of sorted.implementation) {
     const n = issues.get(x.id);
-    rows.push({ id: x.id, spec: spec(x.id), verdict: "implementation", outcome: n ? `regression: #${n}` : "regression (the issue could not be opened)" });
+    rows.push({ id: x.id, spec: spec(x.id), verdict: "implementation", outcome: n ? `regression: #${n}${added.has(x.id) ? " (added to the open issue with the same cause)" : ""}` : "regression (the issue could not be opened)" });
   }
   for (const x of sorted.spec) {
     const url = specPrs.get(x.id);
@@ -415,10 +552,13 @@ export function triageNames(runId, n) {
 //                                          { ok, swept: [id] } with the other tests it updated for the same causes
 //   rerun(ids)                           → [{ id, status }] of running those IDs once more
 //   openIssue({ title, body, spec, ids }) → the app issue's number, or null
+//   commentIssue({ issue, body, ids })   → adds IDs to an open regression issue with the same cause; its number, or null
 //   proposeSpec({ items, verdict, batch, n }) → the spec PR's url, or null
 // unimplemented: the specs merged but not implemented yet (unimplementedSpecs); verdicts resting on them become unsure
+// existing: the open regression issues' causes (regressionCauses); specFiles: every spec file, for the issue's spec line.
+// The judge gets (batch, n, { causes }): the implementation causes earlier batches gave, to reuse their words
 // Returns { sorted, rows, testResults, issues, specPrs, unresolved }
-export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, openIssue, proposeSpec, issueContext = {}, unimplemented = [], log = () => {} }) {
+export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, openIssue, commentIssue = null, proposeSpec, issueContext = {}, unimplemented = [], existing = [], specFiles = [], log = () => {} }) {
   const batches = triageBatches(ids, specOf);
   const perBatch = [];
   const fixed = [];
@@ -428,7 +568,8 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
     const n = i + 1;
     log(`regress triage: asking the judge about ${batch.ids.join(", ")} (${n}/${batches.length}${batch.specs.length ? `; ${batch.specs.join(", ")}` : ""})`);
     let verdict = null;
-    try { verdict = judge(batch, n); } catch (e) { log(`regress triage: the judge call failed: ${String(e?.message ?? e).split("\n")[0]}`); }
+    const causes = [...new Set(perBatch.flatMap((b) => b.implementation.map(implCause)).filter(Boolean))];
+    try { verdict = judge(batch, n, { causes }); } catch (e) { log(`regress triage: the judge call failed: ${String(e?.message ?? e).split("\n")[0]}`); }
     // Verdicts that rest on a spec that isn't implemented yet are dropped before anything acts on them
     const { sorted, ignored } = guardUnimplemented(sortVerdicts(verdict, batch.ids), unimplemented);
     for (const line of ignoredLines(ignored)) log(line);
@@ -473,17 +614,31 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
     log(`regress triage: after the test fix, ${passing.length} of ${counted.length} pass${extra.length ? ` (${extra.length} swept)` : ""}${passing.length < counted.length ? `; still failing: ${counted.filter((id) => !passing.includes(id)).join(", ")}` : ""}`);
   }
 
-  // One issue per spec for the regressions
+  // One issue per cause for the regressions, or a comment on the open one that already has it
   const issues = new Map();
-  for (const group of groupBySpec(sorted.implementation, specOf)) {
-    const { title, body, dropped } = regressionIssue(group, issueContext);
+  const added = new Set();
+  const short = (c) => c.length > 80 ? `${c.slice(0, 79)}…` : c;
+  for (const group of groupByCause(sorted.implementation, specOf, { specFiles })) {
+    const target = commentIssue ? matchExisting(group, existing) : null;
+    const { title, body, dropped } = target ? { title: null, ...regressionComment(group, issueContext) } : regressionIssue(group, issueContext);
     if (dropped.length) log(`regress triage: dropped ${dropped.length} sentence${dropped.length === 1 ? "" : "s"} that looked like test details from the hints for ${[...new Set(dropped.map((d) => d.id))].join(", ")}`);
     let n = null;
-    try { n = openIssue({ title, body, spec: group.spec, ids: group.ids }); } catch (e) { log(`regress triage: could not open the issue for ${group.ids.join(", ")}: ${String(e?.message ?? e).split("\n")[0]}`); }
-    if (n) for (const id of group.ids) issues.set(id, n);
+    try {
+      n = target ? commentIssue({ issue: target, body, ids: group.ids }) : openIssue({ title, body, spec: group.spec, ids: group.ids });
+    } catch (e) { log(`regress triage: could not ${target ? `comment on #${target}` : "open the issue"} for ${group.ids.join(", ")}: ${String(e?.message ?? e).split("\n")[0]}`); }
+    if (!n) continue;
+    for (const id of group.ids) issues.set(id, n);
+    const about = group.cause ? `cause: ${short(group.cause)}` : `spec: ${group.spec ?? "unknown"}`;
+    if (target) {
+      for (const id of group.ids) added.add(id);
+      log(`regress triage: added IDs to existing #${n} (${about}): ${group.ids.join(", ")}`);
+    } else {
+      log(`regress triage: regression #${n} (${about}): ${group.ids.join(", ")}`);
+      // A later group with the same cause (or naming it) goes to this one
+      if (group.cause) existing = [...existing, { issue: n, title, cause: group.cause }];
+    }
   }
-  if (issues.size) log(`regress triage: regressions filed as ${[...new Set(issues.values())].map((n) => `#${n}`).join(", ")}`);
 
-  const rows = triageRows({ sorted, specOf, testResults, issues, specPrs, swept: extra.filter((id) => !otherVerdict.has(id)) });
+  const rows = triageRows({ sorted, specOf, testResults, issues, added, specPrs, swept: extra.filter((id) => !otherVerdict.has(id)) });
   return { sorted, rows, testResults, issues, specPrs, swept: extra, unresolved: unresolvedIds(failing, testResults) };
 }
