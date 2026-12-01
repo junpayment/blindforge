@@ -66,7 +66,8 @@ export function classify(message) {
   if (/^Merged: /.test(m)) return { stage: "deploy" };
   if (/^Created Release:/.test(m)) return { stage: "deploy" };
   if (/^regressAfterMerge:|^regress: every hidden test/.test(m)) return { stage: "regress" };
-  if ((x = m.match(/^regress: (\d+) failing: (.*)$/))) return { stage: "regress", result: "failed", ids: idList(x[2]) };
+  // "(540 not run)": a run stopped early (bin/regress-stop.mjs); the tests that didn't run aren't failing
+  if ((x = m.match(/^regress: (\d+) failing(?: \(\d+ not run\))?: (.*)$/))) return { stage: "regress", result: "failed", ids: idList(x[2]) };
   if (/^regress: all \d+ passed/.test(m)) return { stage: "regress", result: "passed" };
   if (/^Finished without passing/.test(m)) return { end: "failed" };
   // A phase cut off by the time limit or the output watchdog (bin/stall.mjs)

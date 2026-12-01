@@ -143,12 +143,16 @@ services:
       - ./reporter:/reporter:ro
     environment:
       - BASE_URL=http://localhost:8787
-      # Extra playwright arguments added by the factory (shorter timeouts, no retries and more workers for the check run against the unimplemented app; workers for regression runs)
+      # Extra playwright arguments added by the factory (shorter timeouts, no retries and more workers for the check run against the unimplemented app; workers and --max-failures for regression runs)
       - HOLDOUT_ARGS=${HOLDOUT_ARGS:-}
       # Which tests to run (a Playwright --grep pattern). Empty runs them all. Passed quoted, so it may contain spaces
       - HOLDOUT_GREP=${HOLDOUT_GREP:-}
       # Playwright's --global-timeout (ms), set a little below the container's limit so a hung test still leaves a report
       - HOLDOUT_GLOBAL_TIMEOUT=${HOLDOUT_GLOBAL_TIMEOUT:-}
+      # Regression runs only: stop once more than this share of the finished tests failed, after at least
+      # BLINDFORGE_STOP_MIN_TESTS finished (regressMaxFailureRatio; read by reporter/fail-fast.cjs). Empty = off
+      - BLINDFORGE_STOP_RATIO=${BLINDFORGE_STOP_RATIO:-}
+      - BLINDFORGE_STOP_MIN_TESTS=${BLINDFORGE_STOP_MIN_TESTS:-}
     command:
       - sh
       - -c

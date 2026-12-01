@@ -251,6 +251,15 @@ After a series of specs that redesign earlier ones, most failures in a full regr
 
 More than `regressTriageMaxIds` failures (default 60) are not triaged: something bigger broke, and the issue says so. The judge and the test writer take no heavy slot; the re-run of the fixed tests takes one, like any holdout run. `regressTriage: false` keeps only the regress issue.
 
+#### Stopping a regression run early
+
+When a change breaks most of the app, most tests fail, many of them only after waiting for their timeouts, so a full run could take hours, hit its time limit, and then be too big to triage anyway. So a regression run (`blindforge regress`, the run at the end of a queue, the full or affected run after a merge) stops early:
+
+- **After `regressMaxFailures` failed tests.** Passed to Playwright as `--max-failures`. A test counts once its last retry has failed; a test that timed out counts as failed. Unset, it is `regressTriageMaxIds` (60 by default), so what a stopped run found can still be triaged; with `regressTriageMaxIds: 0` (no limit) it is unset too. `regressMaxFailures: 0` turns it off.
+- **When most of the finished tests fail.** Once at least `regressMinTestsBeforeRatio` tests (default 50) have finished and more than `regressMaxFailureRatio` of them (default 0.5) failed, the progress reporter (the one `blindforge status` reads) stops Playwright the way Ctrl+C does. On a large suite this comes well before the absolute count. `regressMaxFailureRatio: 0` turns it off.
+
+Either way Playwright still writes its report, and blindforge logs `regress: stopped early after N failures (M of T tests not run): something big broke`. The run counts as failed (never as a pass, even with no failures), the regress issue says it was stopped early and how many tests did not run, and the failures it did see are triaged as usual. Tests that did not run (never started, or interrupted by the stop) are not failures: they are left out of the failing list, the issue's list and the triage, and only counted. The same goes for a run that hit its time limit (`regress: hit its time limit after N failures (M of T tests not run)`). While tests did not run, a triage that fixes every failure doesn't close the issue: run `blindforge regress` again. Builds (scoring, the pre-merge full run) and the triage's re-run never stop early.
+
 ### Flaky tests
 
 - **Lint and type-check**: the holdout repo's `npm run lint` (in [`templates/holdout`](templates/holdout)) runs ESLint rules that reject patterns that make tests flaky (fixed sleeps, reads that don't wait, `networkidle`, `force: true`), then `tsc --noEmit`, which catches mistakes such as calling a helper that only exists inside another test. The holdout agent has to pass it.
@@ -382,7 +391,7 @@ The window applies to merges (KPIs 1–3) and to the runs that started in it (4,
 4. **Wasted attempts**: AI attempts that didn't pass, by the cause of the failure: infra (the holdout couldn't run, Docker errors, exit 125, a failed clone), stall (cut off for no output or the time limit), flaky (failed only when repeated), gates, holdout. Also the infra / stall / flaky retries that happened inside attempts, and the judge's verdicts (how many judge calls blamed the test, the implementation, the spec).
 5. **Time by phase**: total and per-occurrence median of agent, gates, holdout, holdout-writer (including the new tests' run against the unimplemented app) and judge. A phase runs from its start line to the next event; `… Retrying` lines don't end it. Under the phases, `agent の e2e` is how many e2e commands the implementing AI ran in its own container, their total time and the number per attempt (`agentE2eMaxRuns`), from the `agentE2e` counts in the run file; runs from before those were recorded don't count.
 6. **Human wait**: from a stop for a person (exception paths, `Finished without passing`, the judge waiting or finding a spec problem, a zero-test holdout, a conflict, an error that isn't infrastructure) to the issue's next run or its merge. Total and median of the finished waits; waits still going are shown apart.
-7. **Runs stopped by infra**: runs that ended with an infrastructure error or a stall that happened twice.
+7. **Runs stopped by infra**: runs that ended with an infrastructure error or a stall that happened twice. When a regression run in the window was cut short, a `regress を途中で止めた` row adds how many: stopped early because most tests failed, or at the time limit (see "Stopping a regression run early").
 8. **Slot waits**: time spent waiting for a build slot (`slotWaitMs`) and for heavy slots (`heavyWaitMs`), total, median and how many runs waited, over every run of the app (regress too). The wait lines end the phase before them and the next phase starts after the slot is held, so no wait is counted in 5.
 
 Runs without `finishedAt` (still running, or killed) count as unfinished: their open attempts aren't counted as wasted and their last phase isn't timed.
@@ -459,6 +468,9 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `testOwners` | Record which open issue changed which hidden test (`state/<app>.test-owners.json`), leave those tests out of other builds' and regression verdicts until it merges, and keep other issues' test writers off them (default `true`) |
 | `regressTriage` | When a regression run fails, have the judge triage the failures: fix outdated tests in the holdout, open an issue per spec for regressions, open spec PRs (default `true`, `false` = only the regress issue; see "Triaging a failing regression") |
 | `regressTriageMaxIds` | Don't triage a regression run with more failures than this (default 60, `0` = no limit) |
+| `regressMaxFailures` | Stop a regression run after this many failed tests (Playwright `--max-failures`; default: `regressTriageMaxIds`, `0` = never; see "Stopping a regression run early") |
+| `regressMaxFailureRatio` | Stop a regression run once more than this share of the finished tests failed (default `0.5`, `0` = never) |
+| `regressMinTestsBeforeRatio` | How many tests must finish before `regressMaxFailureRatio` applies (default 50) |
 | `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |
 | `unimplementedCheckWorkers` | Playwright `--workers` for the holdout writer's run against the unimplemented app (a number or a percentage such as `"50%"`; default 4). Those tests mostly wait for timeouts, so more workers than the scoring runs is fine. Scoring and regression runs are unaffected |
 | `gatesRetryUnrelated` | When the gates fail only on e2e (Playwright) tests, or unit tests (vitest, jest) that timed out, in files the attempt didn't change, run the gates once more; a pass then counts, and the tests go into the flaky ledger (default `true`, `false` = off) |
