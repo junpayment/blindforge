@@ -44,11 +44,21 @@ export function splitUnmerged(summary, unmerged) {
   return { counted, skipped, issues: [...issues].sort((a, b) => a - b) };
 }
 
-// "3 tests of unmerged issues (#4, #7) skipped from the verdict", or "" when none were
-export function unmergedNote({ skipped, issues }) {
+// "3 tests of unmerged issues (#4, #7) skipped from the verdict", or "" when none were. excluded: they were left out
+// of the run itself ("... excluded from the run")
+export function unmergedNote({ skipped, issues }, { excluded = false } = {}) {
   if (!skipped.length) return "";
   const n = skipped.length;
-  return `${n} test${n === 1 ? "" : "s"} of unmerged issue${issues.length === 1 ? "" : "s"} (${issues.map((i) => `#${i}`).join(", ")}) skipped from the verdict`;
+  return `${n} test${n === 1 ? "" : "s"} of unmerged issue${issues.length === 1 ? "" : "s"} (${issues.map((i) => `#${i}`).join(", ")}) ${excluded ? "excluded from the run" : "skipped from the verdict"}`;
+}
+
+// split (splitUnmerged's result) plus the IDs left out of the run (they aren't in its report), each once.
+// unmerged: Map<id, issue>. Returns { skipped, issues } for unmergedNote
+export function withExcluded(split, excludedIds = [], unmerged = new Map()) {
+  const ids = new Set([...split.skipped.map((x) => x.id), ...excludedIds]);
+  const issues = new Set(split.issues);
+  for (const id of excludedIds) if (unmerged.has(id)) issues.add(unmerged.get(id));
+  return { skipped: [...ids].map((id) => ({ id })), issues: [...issues].sort((a, b) => a - b) };
 }
 
 // The specs on the base branch whose issue is open: merged (a spec PR merges before its build), but not implemented.
