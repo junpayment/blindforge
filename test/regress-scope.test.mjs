@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   affectedIds, buildScopeIds, fullRegressDue, fullRegressEvery, holdoutTestIds, noteFullRegress, planRegressAfterMerge,
-  readRegressCount, referencedNote, regressMode, regressWorkersArg, runFullRegressIfDue, scopeLabel, scoreReferenced,
+  preMergeFailures, preMergeFullRegress, readRegressCount, referencedNote, regressMode, regressWorkersArg, runFullRegressIfDue, scopeLabel,
+  scoreReferenced,
 } from "../bin/regress-scope.mjs";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "regress-scope-"));
@@ -115,7 +116,7 @@ const known = new Set(["P4", "P7", "P8", "Q1", "Q2"]);
 
 test("buildScopeIds adds the referenced IDs by default, the same ones as affectedIds", () => {
   const r = buildScopeIds({ app: {}, ownIds: ["Q1", "Q2"], specText: changingSpec, knownIds: known });
-  assert.deepEqual(r, affectedIds({ ownIds: ["Q1", "Q2"], specText: changingSpec, knownIds: known }));
+  assert.deepEqual(r, { ...affectedIds({ ownIds: ["Q1", "Q2"], specText: changingSpec, knownIds: known }), updatedIds: [] });
   assert.deepEqual(r.referencedIds, ["P4", "P7"]);
   assert.deepEqual(r.ids, ["Q1", "Q2", "P4", "P7"]);
   assert.equal(scopeLabel({ file: "specs/002-bar.md", ...r }), "2 IDs of specs/002-bar.md + 2 referenced (P4, P7) + @golden");
@@ -126,7 +127,7 @@ test("scoreReferenced: false keeps only the spec's own IDs", () => {
   assert.equal(scoreReferenced(undefined), true);
   assert.equal(scoreReferenced({ scoreReferenced: false }), false);
   const r = buildScopeIds({ app: { scoreReferenced: false }, ownIds: ["Q1", "Q2", "Q1"], specText: changingSpec, knownIds: known });
-  assert.deepEqual(r, { ownIds: ["Q1", "Q2"], referencedIds: [], ids: ["Q1", "Q2"] });
+  assert.deepEqual(r, { ownIds: ["Q1", "Q2"], referencedIds: [], updatedIds: [], ids: ["Q1", "Q2"] });
   assert.equal(scopeLabel({ file: "specs/002-bar.md", ...r }), "2 IDs of specs/002-bar.md + @golden");
 });
 
@@ -135,4 +136,40 @@ test("referencedNote tells the writer which earlier tests it may update, or noth
   const note = referencedNote(["P4", "P7"]);
   assert.match(note, /P4, P7/);
   assert.match(note, /explicitly changes/);
+});
+
+test("buildScopeIds adds the tests of other specs changed for this issue, once, after own and referenced", () => {
+  const knownIds = new Set(["A1", "B2", "C3", "D4"]);
+  const r = buildScopeIds({ app: {}, ownIds: ["E1"], specText: "replaces B2", knownIds, updatedIds: ["D4", "B2", "E1", "C3", "D4"] });
+  assert.deepEqual(r.referencedIds, ["B2"]);
+  assert.deepEqual(r.updatedIds, ["C3", "D4"]);
+  assert.deepEqual(r.ids, ["E1", "B2", "C3", "D4"]);
+  // Scored even with scoreReferenced off: they expect this issue's behaviour
+  const off = buildScopeIds({ app: { scoreReferenced: false }, ownIds: ["E1"], specText: "replaces B2", knownIds, updatedIds: ["C3"] });
+  assert.deepEqual(off.ids, ["E1", "C3"]);
+  assert.deepEqual(buildScopeIds({ app: {}, ownIds: ["E1"] }).updatedIds, []);
+});
+
+test("scopeLabel names the updated tests", () => {
+  assert.equal(scopeLabel({ file: "specs/005-x.md", ownIds: ["E1"], referencedIds: [], updatedIds: ["C3", "D4"] }),
+    "1 IDs of specs/005-x.md + 2 updated for this issue (C3, D4) + @golden");
+  assert.equal(scopeLabel({ file: "specs/005-x.md", ownIds: ["E1"], referencedIds: ["B2"] }), "1 IDs of specs/005-x.md + 1 referenced (B2) + @golden");
+});
+
+test("preMergeFullRegress is off by default and with holdoutScope all", () => {
+  assert.equal(preMergeFullRegress({}), false);
+  assert.equal(preMergeFullRegress({ preMergeFullRegress: "yes" }), false);
+  assert.equal(preMergeFullRegress({ preMergeFullRegress: true }), true);
+  assert.equal(preMergeFullRegress({ preMergeFullRegress: true, holdoutScope: "all" }), false);
+});
+
+test("preMergeFailures counts failures that aren't excluded and names those outside the scored set", () => {
+  const summary = [
+    { id: "E1", status: "passed" }, { id: "A1", status: "failed" }, { id: "A10", status: "timedOut" },
+    { id: "A2", status: "failed" }, { id: "B1", status: "failed" }, { id: "E2", status: "failed" }, { id: "A1", status: "failed" },
+  ];
+  const r = preMergeFailures({ summary, scopeIds: ["E1", "E2"], excluded: new Map([["B1", 7]]) });
+  assert.deepEqual(r.failing, ["A1", "A2", "A10", "E2"]);
+  assert.deepEqual(r.outside, ["A1", "A2", "A10"]);
+  assert.deepEqual(preMergeFailures({ summary: [{ id: "A1", status: "passed" }] }), { failing: [], outside: [] });
 });

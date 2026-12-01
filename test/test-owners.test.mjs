@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  changedTestIds, excludedByOwners, protectedNote, pruneOwners, readOwners, recordOwners, restoreTests, skipLines, splitExcluded, testBlocks,
+  changedTestIds, excludedByOwners, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners, restoreTests, skipLines, splitExcluded, testBlocks,
 } from "../bin/test-owners.mjs";
 
 const file = (tests, { prefix = 'import { test, expect } from "@playwright/test";\n\n' } = {}) =>
@@ -115,4 +115,21 @@ test("the ledger records, overwrites with the latest issue, and prunes closed is
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test("parseUpdatedTests reads IDs in any list form, drops own IDs and IDs without a test", () => {
+  const text = "B2\nC3, D4\n- A1 (cards start collapsed)\nZ99\nnot-an-id b5\n";
+  assert.deepEqual(parseUpdatedTests(text, { ownIds: ["A1"], knownIds: new Set(["A1", "B2", "C3", "D4"]) }), ["B2", "C3", "D4"]);
+  assert.deepEqual(parseUpdatedTests("C10 C9 C9"), ["C9", "C10"]);
+  assert.deepEqual(parseUpdatedTests(""), []);
+  assert.deepEqual(parseUpdatedTests(undefined), []);
+});
+
+test("ownedBy lists the IDs the ledger records for one issue", () => {
+  const owners = { A2: { issue: 7, at: null }, A10: { issue: 7, at: null }, B1: { issue: 9, at: null } };
+  assert.deepEqual(ownedBy(owners, 7), ["A2", "A10"]);
+  assert.deepEqual(ownedBy(owners, "9"), ["B1"]);
+  assert.deepEqual(ownedBy(owners, 3), []);
+  assert.deepEqual(ownedBy(owners, "regress"), []);
+  assert.deepEqual(ownedBy(undefined, 7), []);
 });

@@ -132,19 +132,39 @@ export function affectedIds({ ownIds = [], specText = "", knownIds = new Set() }
 export const scoreReferenced = (app) => app?.scoreReferenced !== false;
 
 // What a build scores by default (holdoutScope other than "all"): the spec's own IDs, plus the referenced ones when
-// scoreReferenced is on. Returns { ownIds, referencedIds, ids } like affectedIds; the caller adds @golden
-export function buildScopeIds({ app, ownIds = [], specText = "", knownIds = new Set() }) {
-  if (!scoreReferenced(app)) {
-    const own = [...new Set(ownIds)];
-    return { ownIds: own, referencedIds: [], ids: own };
-  }
-  return affectedIds({ ownIds, specText, knownIds });
+// scoreReferenced is on, plus updatedIds: tests of other specs changed for this issue (the test owners ledger: the
+// writer's sweep for tests that depend on behaviour the spec changes, judge fixes). Those expect this issue's behaviour,
+// so they are scored before the merge too. Returns { ownIds, referencedIds, updatedIds, ids }; the caller adds @golden
+export function buildScopeIds({ app, ownIds = [], specText = "", knownIds = new Set(), updatedIds = [] }) {
+  const base = scoreReferenced(app)
+    ? affectedIds({ ownIds, specText, knownIds })
+    : { ownIds: [...new Set(ownIds)], referencedIds: [] };
+  const seen = new Set([...base.ownIds, ...base.referencedIds]);
+  const updated = [...new Set(updatedIds)].filter((id) => !seen.has(id)).sort(byId);
+  return { ...base, updatedIds: updated, ids: [...base.ownIds, ...base.referencedIds, ...updated] };
 }
 
-// "N IDs of <file> + M referenced (…) + @golden", for the log and the regress issue
-export function scopeLabel({ file, ownIds, referencedIds }) {
+const byId = (a, b) => a.localeCompare(b, "en", { numeric: true });
+
+// "N IDs of <file> + M referenced (…) + K updated for this issue (…) + @golden", for the log and the regress issue
+export function scopeLabel({ file, ownIds, referencedIds, updatedIds = [] }) {
   return `${ownIds.length} IDs of ${file}` +
-    `${referencedIds.length ? ` + ${referencedIds.length} referenced (${referencedIds.join(", ")})` : ""} + @golden`;
+    `${referencedIds.length ? ` + ${referencedIds.length} referenced (${referencedIds.join(", ")})` : ""}` +
+    `${updatedIds.length ? ` + ${updatedIds.length} updated for this issue (${updatedIds.join(", ")})` : ""} + @golden`;
+}
+
+// preMergeFullRegress (default false): after a build passes its scored set, run every hidden test against the build's
+// branch once before merging. Failures go back into the build like any failing test (judge: outdated test, or the
+// implementation broke another spec), instead of turning up in the regression after the merge
+export const preMergeFullRegress = (app) => app?.preMergeFullRegress === true && app?.holdoutScope !== "all";
+
+// summary: [{ id, status }] of the pre-merge full run; excluded: Map/Set of IDs that don't count (tests other open
+// issues changed, tests of specs whose issue is open). Returns { failing, outside }: every failing ID that counts,
+// and those of them outside the build's scored set (scopeIds), each sorted
+export function preMergeFailures({ summary = [], scopeIds = [], excluded = new Set() }) {
+  const scope = new Set(scopeIds);
+  const failing = [...new Set(summary.filter((x) => x.status !== "passed" && !excluded.has(x.id)).map((x) => x.id))].sort(byId);
+  return { failing, outside: failing.filter((id) => !scope.has(id)) };
 }
 
 // For the holdout writer of a new spec: what to say about tests of earlier specs that this spec mentions.

@@ -175,3 +175,32 @@ export function protectedNote(excluded) {
     "They may expect behavior that isn't on the base branch yet; that is expected and not yours to fix. Any change you make to them is discarded.",
   ].join(" ");
 }
+
+// ---- The writer's list of tests of other specs it updated ----
+// The test writer can't always tell blindforge through the diff which tests it changed: a change to a shared helper is
+// attributed to no ID. So it lists every test of another spec it updated (its sweep for tests that depend on behaviour
+// the spec removes, hides, renames, moves or recounts) in this file at the root of the holdout clone. The file is never
+// committed (only tests/ and scenarios/ are). Its IDs are recorded as the issue's, so the build scores them
+
+export const UPDATED_TESTS_FILE = ".blindforge-updated-tests";
+
+// IDs in the writer's file (any whitespace, comma or line separated list; anything else on a line is ignored),
+// minus this spec's own IDs, and minus IDs that have no test when knownIds is given. Sorted
+export function parseUpdatedTests(text, { ownIds = [], knownIds = null } = {}) {
+  const own = new Set(ownIds);
+  const out = new Set();
+  for (const m of String(text ?? "").matchAll(/\b([A-Z]+\d+)\b/g)) {
+    const id = m[1];
+    if (own.has(id)) continue;
+    if (knownIds && knownIds.size && !knownIds.has(id)) continue;
+    out.add(id);
+  }
+  return [...out].sort(byId);
+}
+
+// The IDs the ledger records for this issue, sorted
+export function ownedBy(owners, issue) {
+  const n = Number(issue);
+  if (!Number.isInteger(n)) return [];
+  return Object.keys(owners ?? {}).filter((id) => Number(owners[id]?.issue) === n).sort(byId);
+}

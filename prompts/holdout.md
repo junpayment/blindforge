@@ -15,8 +15,13 @@ You are the acceptance-test (holdout) agent. **You do not implement the app.** Y
 2. Read `/app/{{specFile}}`, especially the sections on acceptance criteria, screens and UI contract, API, and authentication and authorization
 3. Write one test per acceptance-criteria ID
 4. In `/work/scenarios/`, write the list of this spec's scenarios (each ID and what it checks)
-5. Run `npm ci && BASE_URL=http://localhost:8787 npx playwright test --list` and confirm that a test is listed for every ID
-6. When you're done, briefly summarize the tests you wrote and finish
+5. **Sweep for tests this spec makes outdated.** Tests of earlier specs can depend on behaviour this spec changes without the spec naming their IDs. Before finishing:
+   1. List every user-visible element, text, role/name, count, URL or default state that this spec removes, renames, moves, hides by default (e.g. collapsed, behind a tab or menu), or changes the count or order of (e.g. a list now has two more items, a region is gone, cards start collapsed)
+   2. For each, search the whole holdout suite (every file in `/work/tests/`, including `tests/helpers/`), e.g. with `grep -rn` for the role names, accessible names, texts, labels, regions and URLs involved, for tests that depend on the old behaviour
+   3. Update those tests, or the shared helpers they use, so they test the new behaviour while keeping what they were checking (e.g. expand the card first, then check its contents; expect the new count). Keep their names (`<ID> description`), don't loosen them beyond what this spec changes, and add a short note to the ID's row in `scenarios/`
+   4. Write the IDs of every test of another spec you updated, directly or through a helper, to `/work/{{updatedTestsFile}}`, one per line (create the file even if you updated none, and leave it empty then). blindforge scores those tests in this build and keeps other builds off them until it merges. Don't list this spec's own IDs, and skip tests you were told not to modify
+6. Run `npm ci && BASE_URL=http://localhost:8787 npx playwright test --list` and confirm that a test is listed for every ID
+7. When you're done, briefly summarize the tests you wrote and the tests of other specs you updated (one line per ID), and finish
 
 ## Rules
 

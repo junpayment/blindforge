@@ -50,15 +50,16 @@ import {
   describeFailure, failedTwice, flakyItem, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
 } from "./gates-flaky.mjs";
 import {
-  affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, readRegressCount, referencedNote, regressWorkersArg,
-  scopeLabel, scoreReferenced,
+  affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, preMergeFailures, preMergeFullRegress, readRegressCount,
+  referencedNote, regressWorkersArg, scopeLabel, scoreReferenced,
 } from "./regress-scope.mjs";
 import {
   decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, triageNames, triageSettings, triageTable,
 } from "./regress-triage.mjs";
 import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
 import {
-  changedTestIds, excludedByOwners, protectedNote, pruneOwners, readOwners, recordOwners, restoreTests, skipLines, splitExcluded,
+  changedTestIds, excludedByOwners, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners, restoreTests, skipLines,
+  splitExcluded, UPDATED_TESTS_FILE,
 } from "./test-owners.mjs";
 import { isSpecFile, mergeIds, nextSpecNumber, otherSpecPrs, specBranch, specTextIds, takenByOpenPrs } from "./open-spec-prs.mjs";
 import { blindforgeCommit } from "./stats.mjs";
@@ -776,20 +777,23 @@ function specTextIn(dir, file) {
 }
 
 // What a build scores: this spec's tests, tests of other specs the spec mentions (scoreReferenced, default on;
-// the same IDs an "affected" regress adds), plus the golden path. Or every test (holdoutScope: all).
-// The full suite runs separately with `blindforge regress`
+// the same IDs an "affected" regress adds), tests of other specs changed for this issue (the test owners ledger),
+// plus the golden path. Or every test (holdoutScope: all).
+// The full suite runs separately with `blindforge regress` (or before the merge, preMergeFullRegress)
 function buildScope(ctx) {
   if (ctx.app.holdoutScope === "all") return { label: "all tests" };
   const on = scoreReferenced(ctx.app);
-  const { ownIds, referencedIds, ids } = buildScopeIds({
+  const { ownIds, referencedIds, updatedIds, ids } = buildScopeIds({
     app: ctx.app,
     ownIds: ctx.target.ids,
     specText: on ? specTextIn(ctx.workspace, ctx.target.file) : "",
     knownIds: on && ctx.holdout && existsSync(ctx.holdout) ? holdoutTestIds(ctx.holdout) : new Set(),
+    updatedIds: selfOwnedIds(ctx),
   });
   return {
+    ids,
     grep: idGrep(ids, { golden: true }),
-    label: scopeLabel({ file: ctx.target.file, ownIds, referencedIds }),
+    label: scopeLabel({ file: ctx.target.file, ownIds, referencedIds, updatedIds }),
   };
 }
 
@@ -922,10 +926,16 @@ async function regress(appName, { affected, merged } = {}) {
   let scope = { label: "all tests" };
   if (affected) {
     const specText = specTextIn(ctx.workspace, affected.file);
-    const { ownIds, referencedIds, ids } = affectedIds({ ownIds: affected.ids, specText, knownIds: holdoutTestIds(ctx.holdout) });
+    const known = holdoutTestIds(ctx.holdout);
+    const { ownIds, referencedIds } = affectedIds({ ownIds: affected.ids, specText, knownIds: known });
+    // Plus the tests of other specs changed for the merged issue (read before the ledger prunes its entries)
+    const updated = testOwnersOn(app) && merged != null
+      ? ownedBy(readOwners(app.name, { stateDir: STATE_DIR }), merged).filter((id) => known.has(id) && !ownIds.includes(id) && !referencedIds.includes(id))
+      : [];
+    const ids = [...ownIds, ...referencedIds, ...updated];
     scope = {
       grep: ids.length ? idGrep(ids, { golden: true }) : "@golden",
-      label: `affected: ${scopeLabel({ file: affected.file, ownIds, referencedIds })}`,
+      label: `affected: ${scopeLabel({ file: affected.file, ownIds, referencedIds, updatedIds: updated })}`,
     };
   }
   // Tests of specs whose issue is still open (a build in progress merged them into the holdout; the implementation
@@ -1174,6 +1184,29 @@ function ownedExclusions(ctx, { merged = null } = {}) {
 // For the test writer's prompts
 const ownedNote = (ctx) => protectedNote(ownedExclusions(ctx));
 
+// IDs the ledger records as changed for this build's own issue: scored with the build (buildScope)
+function selfOwnedIds(ctx) {
+  if (!testOwnersOn(ctx.app) || typeof ctx.issue !== "number") return [];
+  return ownedBy(readOwners(ctx.app.name, { stateDir: STATE_DIR }), ctx.issue);
+}
+
+// The writer's list of tests of other specs it updated (UPDATED_TESTS_FILE at the root of the holdout clone), read and
+// removed. Tests another open issue changed are dropped: they aren't this issue's to change (guardOwnedTests)
+function takeUpdatedTests(ctx, { ownIds = [] } = {}) {
+  const file = join(ctx.holdout, UPDATED_TESTS_FILE);
+  if (!existsSync(file)) return [];
+  let text = "";
+  try { text = readFileSync(file, "utf8"); } catch { /* unreadable: nothing listed */ }
+  rmSync(file, { force: true });
+  const excluded = ownedExclusions(ctx);
+  const ids = parseUpdatedTests(text, { ownIds, knownIds: holdoutTestIds(ctx.holdout) });
+  const dropped = ids.filter((id) => excluded.has(id));
+  if (dropped.length) log(`holdout: the writer listed ${dropped.join(", ")} as updated, but another open issue changed them; not taking them`);
+  const kept = ids.filter((id) => !excluded.has(id));
+  if (kept.length) log(`holdout: the writer updated tests of other specs that depend on behaviour this spec changes: ${kept.join(", ")}`);
+  return kept;
+}
+
 // A file at a revision ("<ref>:<path>"), exactly as stored (sh trims), or null when it isn't there
 function gitShow(dir, spec) {
   const res = spawnSync("git", ["-C", dir, "show", spec], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -1243,7 +1276,8 @@ function scoreNow(ctx, { skipGates = false } = {}) {
   // Tests another open issue changed (bin/test-owners.mjs) run, but don't count: they expect that issue's behavior
   const excluded = ownedExclusions(ctx);
   for (const line of skipLines(excluded)) log(`holdout: ${line}`);
-  const run = runHoldout({ ...ctx, notFlaky: new Set(excluded.keys()) }, buildScope(ctx));
+  const scope = buildScope(ctx);
+  const run = runHoldout({ ...ctx, notFlaky: new Set(excluded.keys()) }, scope);
   const summary = splitExcluded(run.summary, excluded).counted;
   const empty = summary.length === 0;
   const passed = summary.every((x) => x.status === "passed");
@@ -1255,8 +1289,36 @@ function scoreNow(ctx, { skipGates = false } = {}) {
     if (unstable.length > 0) {
       return { gates: true, passed: false, empty, intermittent: true, ids: unstable, failures: `Failed holdout scenarios when repeated (intermittent): ${unstable.join(", ")}` };
     }
+    if (preMergeFullRegress(ctx.app)) {
+      const full = preMergeFullRun(ctx, scope, excluded);
+      if (full) return full;
+    }
   }
   return { gates: true, passed, empty, ids, failures: `Failed holdout scenarios: ${ids.join(", ") || "(no result)"}` };
+}
+
+// preMergeFullRegress: the scored set passed, so run every hidden test against this branch once before the merge.
+// The run writes into the attempt's report dir (over the scored run's report, which passed), so the judge reads it
+// like any failing attempt: an older test that this spec makes outdated gets a test verdict (fixed for this issue,
+// then scored with it), a real breakage goes back to the implementer. Tests other open issues changed and tests of
+// specs whose issue is still open don't count, as in `blindforge regress`. Returns a failed result, or null when
+// everything that counts passed
+function preMergeFullRun(ctx, scope, excluded) {
+  const unmerged = skipUnmerged(ctx.app) ? openSpecIds(ctx.app, ctx.workspace, ctx.issue) : new Map();
+  const skip = new Map([...unmerged, ...excluded]);
+  const workers = regressWorkersArg(ctx.app);
+  const run = runHoldout({ ...ctx, notFlaky: new Set(skip.keys()) }, { label: "every hidden test, before the merge (preMergeFullRegress)", ...(workers ? { args: workers } : {}) });
+  const { failing, outside } = preMergeFailures({ summary: run.summary, scopeIds: scope.ids ?? [], excluded: skip });
+  writeFileSync(join(ctx.reportDir, "pre-merge-full.json"), JSON.stringify({ failing, outside, skipped: [...skip.keys()] }));
+  if (!failing.length) {
+    log(`holdout: pre-merge full run: every hidden test that counts passed (${run.summary.filter((x) => !skip.has(x.id)).length})`);
+    return null;
+  }
+  log(`holdout: pre-merge full run: ${failing.length} failing${outside.length ? `, ${outside.length} outside this build's scored set (${outside.join(", ")})` : ""}`);
+  return {
+    gates: true, passed: false, empty: false, ids: failing,
+    failures: `Failed hidden tests in the full run before the merge (the scored tests passed; these may belong to other specs): ${failing.join(", ")}`,
+  };
 }
 
 // ---- Reusing a score on resume ----
@@ -1270,7 +1332,10 @@ function currentScoreKey(ctx, { requireClean = false } = {}) {
   return scoreKey({
     workspaceTree: gitTree(ctx.workspace, { requireClean }),
     holdoutTree: gitTree(ctx.holdout),
-    selection: { grep: buildScope(ctx).grep ?? "(all)", repeatCheck: ctx.app.repeatCheck ?? 3, excluded: [...ownedExclusions(ctx).keys()] },
+    selection: {
+      grep: buildScope(ctx).grep ?? "(all)", repeatCheck: ctx.app.repeatCheck ?? 3, excluded: [...ownedExclusions(ctx).keys()],
+      ...(preMergeFullRegress(ctx.app) ? { preMergeFullRegress: true } : {}),
+    },
     specHash,
   });
 }
@@ -1615,7 +1680,7 @@ function landHoldoutPr(ctx, wctx, url) {
 // Push the holdout clone's current branch as a PR to the holdout repo and merge it
 // Tests another open issue changed are put back first (guardOwnedTests); if nothing is left, no PR (returns null).
 // The IDs the merged change touched are recorded as this issue's (noteOwners)
-function mergeHoldoutBranch(ctx, wctx, title, body) {
+function mergeHoldoutBranch(ctx, wctx, title, body, { extraIds = [] } = {}) {
   syncHoldout(ctx, wctx);
   guardOwnedTests(ctx);
   const ref = `origin/${ctx.app.baseBranch}`;
@@ -1628,7 +1693,7 @@ function mergeHoldoutBranch(ctx, wctx, title, body) {
   landHoldoutPr(ctx, wctx, url);
   log(`Merged the holdout: ${url}`);
   setStatus({ pr: undefined });
-  noteOwners(ctx, changed);
+  noteOwners(ctx, [...new Set([...changed, ...extraIds])]);
   return url;
 }
 
@@ -1852,14 +1917,20 @@ function updateTestsForSpecChange(ctx, diff) {
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(ctx.reportRoot, "spec-update"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   log(`${ctx.target.file} changed since the implementation started. Updating its tests`);
-  runAgent(wctx, render("holdout-spec-update.md", { specFile: ctx.target.file, diff, protectedNote: ownedNote(ctx) }), 0, "holdout-writer");
+  rmSync(join(ctx.holdout, UPDATED_TESTS_FILE), { force: true });
+  runAgent(wctx, render("holdout-spec-update.md", {
+    specFile: ctx.target.file, diff, protectedNote: ownedNote(ctx), updatedTestsFile: UPDATED_TESTS_FILE,
+  }), 0, "holdout-writer");
+  const updated = takeUpdatedTests(ctx, { ownIds: ctx.target.ids });
   if (!commitHoldout(ctx.holdout, `holdout: follow the corrected ${ctx.target.file} (issue #${ctx.issue})`)) {
     log("The test writer changed nothing for the spec update");
     return;
   }
   lintWriterChange(ctx, wctx, "spec update");
   mergeHoldoutBranch(ctx, wctx, `holdout: follow the corrected ${ctx.target.file} (${ctx.app.repo}#${ctx.issue})`,
-    `🤖 ${ctx.target.file} was corrected after its tests were written. The test writer updated the tests for the changed rows.\n\n\`\`\`diff\n${diff}\n\`\`\``);
+    `🤖 ${ctx.target.file} was corrected after its tests were written. The test writer updated the tests for the changed rows.` +
+    `${updated.length ? ` It also updated tests of other specs that depend on behaviour the change affects: ${updated.join(", ")}.` : ""}\n\n\`\`\`diff\n${diff}\n\`\`\``,
+    { extraIds: updated });
 }
 
 // The base branch conflicts with the issue branch (on resume, or in a build whose base moved): the merge is in progress
@@ -2197,7 +2268,9 @@ async function holdout(appName, issue) {
   if (referencedIds.length) log(`${target.file}: mentions tests of earlier specs (${referencedIds.join(", ")}); the writer updates any whose criteria it changes`);
   let prompt = render("holdout.md", {
     specFile: target.file, ids: target.ids.join(", "), referencedNote: referencedNote(referencedIds), protectedNote: ownedNote(ctx),
+    updatedTestsFile: UPDATED_TESTS_FILE,
   });
+  rmSync(join(ctx.holdout, UPDATED_TESTS_FILE), { force: true });
   let reviewed = false;
   let lastCheck = null; // { sha, summary } of the last check run that got past the harness
   for (let attempt = 1; attempt <= app.maxAttempts; attempt++) {
@@ -2282,7 +2355,10 @@ async function holdout(appName, issue) {
     // Other tests may have been merged into the holdout meanwhile; bring them in (a conflict goes to the AI)
     syncHoldout(ctx, ctx);
     guardOwnedTests(ctx);
-    const changed = holdoutChangedIds(ctx.holdout, `origin/${app.baseBranch}`);
+    // Tests of other specs the writer updated because this spec changes behaviour they depend on (also through a
+    // shared helper, which the diff attributes to no ID): recorded as this issue's, so the build scores them
+    const updated = takeUpdatedTests(ctx, { ownIds: target.ids });
+    const changed = [...new Set([...holdoutChangedIds(ctx.holdout, `origin/${app.baseBranch}`), ...updated])];
     const url = openPr(ctx, {
       draft: false,
       force: true,
@@ -2301,6 +2377,7 @@ async function holdout(appName, issue) {
         "| ID | Result |",
         "|---|---|",
         ...rows,
+        ...(updated.length ? ["", `## Tests of other specs updated for this spec`, "", `${updated.join(", ")}: they depend on behaviour this spec changes. The build scores them too.`] : []),
       ].join("\n"),
     });
     landHoldoutPr(ctx, ctx, url);
