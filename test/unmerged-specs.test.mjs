@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { skipUnmerged, specIssue, splitUnmerged, unmergedIds, unmergedNote } from "../bin/unmerged-specs.mjs";
+import { skipUnmerged, specIssue, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedNote } from "../bin/unmerged-specs.mjs";
 
 const spec = (issue, ids, { gates = [] } = {}) => [
   "# A feature",
@@ -70,4 +70,20 @@ test("unmergedNote", () => {
     "3 tests of unmerged issues (#5, #7) skipped from the verdict",
   );
   assert.equal(unmergedNote({ skipped: [{}], issues: [5] }), "1 test of unmerged issue (#5) skipped from the verdict");
+});
+
+test("unimplementedSpecs lists the specs whose issue is open, with their number", () => {
+  const specs = [
+    { file: "010-later.md", text: spec(7, ["J1"]) },
+    { file: "001-done.md", text: spec(1, ["A1"]) },
+    { file: "002-building.md", text: spec(5, ["B1"]) },
+    { file: "notes.md", text: spec(5, []) },
+    { file: "004-no-issue.md", text: spec(null, ["D1"]) },
+  ];
+  assert.deepEqual(unimplementedSpecs({ specs, openIssues: [5, 7] }), [
+    { file: "specs/002-building.md", num: "002", issue: 5 },
+    { file: "specs/010-later.md", num: "010", issue: 7 },
+    { file: "specs/notes.md", num: null, issue: 5 },
+  ]);
+  assert.deepEqual(unimplementedSpecs({ specs, openIssues: [] }), []);
 });

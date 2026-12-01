@@ -28,7 +28,7 @@ You are the only role that sees both sides. The implementing AI never sees the t
 
 ## How to decide
 
-The **spec is the contract**. Judge the test and the implementation against it, never against each other. The implementation's current behavior is not evidence of what the spec means.
+The **spec is the contract**. Judge the test and the implementation against it, never against each other. The implementation's current behavior is not evidence of what the spec means. A spec listed under "Specs that are not in effect yet" (if that section is above) is not part of the contract yet: judge against the behaviour before it.
 
 For each ID:
 

@@ -50,3 +50,14 @@ export function unmergedNote({ skipped, issues }) {
   const n = skipped.length;
   return `${n} test${n === 1 ? "" : "s"} of unmerged issue${issues.length === 1 ? "" : "s"} (${issues.map((i) => `#${i}`).join(", ")}) skipped from the verdict`;
 }
+
+// The specs on the base branch whose issue is open: merged (a spec PR merges before its build), but not implemented.
+// specs: [{ file, text }] (file: "<nnn>-<name>.md"). Returns [{ file: "specs/<file>", num: "<nnn>" | null, issue }]
+// in file order
+export function unimplementedSpecs({ specs = [], openIssues = [] }) {
+  const open = new Set([...openIssues].map(Number));
+  return specs
+    .map((s) => ({ file: `specs/${s.file}`, num: String(s.file).match(/^(\d+)-/)?.[1] ?? null, issue: specIssue(s.text) }))
+    .filter((s) => s.issue !== null && open.has(s.issue))
+    .sort((a, b) => a.file.localeCompare(b.file, "en", { numeric: true }));
+}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   DEFAULT_TRIAGE_MAX_IDS, decideTriage, fixOutcome, groupBySpec, parseRecentLog, proposedSpecFile, regressionIssue, regressNote, runTriage, sortVerdicts,
-  specsOf, sweepNote, testCauses, triageBatches, triageNames, triageRows, triageSettings, triageTable, unresolvedIds, withSwept,
+  citesSpec, guardUnimplemented, ignoredLines, specsOf, sweepNote, testCauses, triageFixOwners, unimplementedNote, unimplementedWriterNote, triageBatches, triageNames, triageRows, triageSettings, triageTable, unresolvedIds, withSwept,
 } from "../bin/regress-triage.mjs";
 
 const spec = (rows) => ["# Spec", "", "## Acceptance criteria", "", "| ID | Criterion |", "| --- | --- |", ...rows.map((id) => `| ${id} | something |`)].join("\n");
@@ -340,4 +340,93 @@ test("runTriage: a fix that didn't merge sweeps nothing", () => {
   const out = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...deps });
   assert.deepEqual(calls.rerun, []);
   assert.deepEqual(out.swept, []);
+});
+
+// ---- Specs merged but not implemented yet ----
+const unimpl = [{ file: "specs/014-collapse.md", num: "014", issue: 45 }];
+
+test("citesSpec: by number in any common form, or by file name; not another number", () => {
+  const s = unimpl[0];
+  for (const t of ["spec 014: cards are collapsed", "Spec 14 changes spec 003 A5", "spec #14", "per specs/014-collapse.md", "014-collapse says", "spec-014"]) {
+    assert.equal(citesSpec(t, s), true, t);
+  }
+  for (const t of ["spec 140: x", "spec 0141", "spec 003: x", "14 items", "", null]) assert.equal(citesSpec(t, s), false, String(t));
+  assert.equal(citesSpec("spec 7", { file: "specs/x.md", num: null, issue: 1 }), false);
+});
+
+test("guardUnimplemented: test verdicts by their cause and implementation verdicts by suspect or hint become unsure", () => {
+  const sorted = {
+    test: [
+      { id: "A1", verdict: "test", toWriter: "w", cause: "spec 014: cards other than the current one are collapsed by default" },
+      { id: "A2", verdict: "test", toWriter: "the test depends on spec 014, which isn't implemented yet" }, // no cause: kept
+      { id: "A3", verdict: "test", toWriter: "w", cause: "spec 009: the list has 12 items" },
+    ],
+    implementation: [
+      { id: "C1", verdict: "implementation", toImplementer: "Steps: a.", suspect: "spec 14 merged without an implementation build" },
+      { id: "C2", verdict: "implementation", toImplementer: "Required (specs/014-collapse.md C2): collapsed." },
+      { id: "C3", verdict: "implementation", toImplementer: "Steps: b.", suspect: "specs/003-history.md" },
+    ],
+    spec: [{ id: "D1", verdict: "spec", specProblem: "spec 014 contradicts spec 003" }],
+    unsure: [{ id: "Z9", verdict: "unsure", question: "?" }],
+    missing: ["E1"],
+  };
+  const { sorted: out, ignored } = guardUnimplemented(sorted, unimpl);
+  assert.deepEqual(out.test.map((x) => x.id), ["A2", "A3"]);
+  assert.deepEqual(out.implementation.map((x) => x.id), ["C3"]);
+  assert.deepEqual(out.spec.map((x) => x.id), ["D1"]);
+  assert.deepEqual(out.unsure.map((x) => x.id), ["Z9", "A1", "C1", "C2"]);
+  assert.match(out.unsure[1].question, /specs\/014-collapse\.md, which is merged but not implemented yet \(issue #45 is open\)/);
+  assert.deepEqual(out.missing, ["E1"]);
+  assert.deepEqual(ignored, [{ spec: unimpl[0], ids: ["A1", "C1", "C2"] }]);
+  assert.deepEqual(ignoredLines(ignored), ["regress triage: ignored verdict(s) based on unimplemented spec 014 (issue #45 open): A1, C1, C2"]);
+  // Nothing unimplemented: unchanged
+  const same = guardUnimplemented(sorted, []);
+  assert.deepEqual(same.sorted.test.map((x) => x.id), ["A1", "A2", "A3"]);
+  assert.deepEqual(same.ignored, []);
+});
+
+test("runTriage: verdicts resting on an unimplemented spec are not fixed, swept or filed, and are logged", () => {
+  const ids = ["A1", "A2", "C2"];
+  const { calls, deps } = harness(() => ({ ids: [
+    { id: "A1", verdict: "test", toWriter: "w", cause: "spec 014: collapsed by default" },
+    { id: "A2", verdict: "test", toWriter: "w", cause: "spec 003: renamed" },
+    { id: "C2", verdict: "implementation", toImplementer: "Steps: a.", suspect: "spec 014 merged without an implementation build" },
+  ] }));
+  const logs = [];
+  const out = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...deps, unimplemented: unimpl, log: (m) => logs.push(m) });
+  assert.deepEqual(calls.fix, [{ ids: ["A2"], n: 1 }]);
+  assert.deepEqual(calls.issues, []);
+  assert.ok(logs.includes("regress triage: ignored verdict(s) based on unimplemented spec 014 (issue #45 open): A1, C2"));
+  const byId = Object.fromEntries(out.rows.map((r) => [r.id, r]));
+  assert.equal(byId.A1.verdict, "unsure");
+  assert.equal(byId.C2.verdict, "unsure");
+  assert.deepEqual(out.unresolved, ["A1", "C2"]);
+});
+
+test("unimplementedNote / unimplementedWriterNote: the specs and the rule, empty when none", () => {
+  const n = unimplementedNote(unimpl);
+  assert.match(n, /`specs\/014-collapse\.md` \(issue #45 is open\)/);
+  assert.match(n, /These specs are merged but NOT implemented yet\. Judge the app against the behaviour before them\. Never give a `test` verdict or a cause based on them, never update tests to their behaviour, and never file an implementation issue because the app lacks their behaviour\./);
+  assert.equal(unimplementedNote([]), "");
+  assert.match(unimplementedWriterNote(unimpl), /Never update a test .* to their behaviour/);
+  assert.equal(unimplementedWriterNote([]), "");
+});
+
+test("triageFixOwners: regress fix PRs whose findings or causes cite an unimplemented spec", () => {
+  const prs = [
+    { title: "holdout: fix tests flagged by the judge (regress o/app@abc)", body: [
+      "🤖 The judge found …", "",
+      "- **A5**: Spec 014 changes spec 003 A5: cards are collapsed by default.",
+      "- **B2**: Spec 002 B2: the total is 3.", "",
+      "It also updated other tests outdated by the same cause: A6, A7.",
+    ].join("\n") },
+    { title: "holdout: fix tests flagged by the judge (regress o/app@def)", body: [
+      "- **C1**: the step order is wrong.", "", "Causes: spec 14: collapsed by default", "",
+      "It also updated other tests outdated by the same cause: C4.",
+    ].join("\n") },
+    { title: "holdout: fix tests flagged by the judge (o/app#9)", body: "- **D1**: spec 014: x" }, // a build's fix: its own ledger
+    { title: "holdout: fix tests flagged by the judge (regress o/app@ghi)", body: "- **E1**: spec 009: x\n\nIt also updated other tests outdated by the same cause: E2." },
+  ];
+  assert.deepEqual([...triageFixOwners(prs, unimpl)].sort(), [["A5", 45], ["A6", 45], ["A7", 45], ["C4", 45]]);
+  assert.equal(triageFixOwners(prs, []).size, 0);
 });
