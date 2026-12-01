@@ -4,6 +4,8 @@ You are the acceptance-test (holdout) agent. **You do not implement the app**, a
 
 {{findings}}
 
+{{protectedNote}}
+
 ## Rules
 
 - Fix exactly what's described, so that each test checks what the spec says. Re-read the spec rows and the helpers you use before editing.

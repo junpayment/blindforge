@@ -43,3 +43,9 @@ test("the conflict prompt has a place for the holdout's note", () => {
 test("the test fix may update a test of an older spec that a newer spec changes", () => {
   assert.match(prompt("holdout-fix.md"), /older spec whose criterion a newer spec explicitly changes/);
 });
+
+test("the test writer's and the judge's prompts have a place for the tests of other open issues", () => {
+  for (const name of ["holdout.md", "holdout-fix.md", "holdout-spec-update.md", "judge.md"]) {
+    assert.match(prompt(name), /\{\{protectedNote\}\}/, name);
+  }
+});

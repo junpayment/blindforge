@@ -213,6 +213,15 @@ It also runs the tests of other specs whose IDs the spec mentions (`scoreReferen
 
 Breakage elsewhere is caught by `blindforge regress <app>`, which runs every test against the base branch. Run it after merges or on a schedule (cron, launchd, a CI job), or set `regressAfterMerge: true` to run it automatically after every auto-merge. A failing regression doesn't change the build's result; it opens (or comments on) one issue on the app repo. Tests of a spec whose issue (`issue: #<n>`) is still open, such as a build in progress whose tests are already in the holdout, still run but are left out of the verdict, the issue and the flaky ledger, and the run says how many it left out (`regressSkipUnmerged: false` counts them).
 
+#### Tests another open issue changed
+
+A build merges its holdout changes at once (new tests, older tests its spec changes, the judge's fixes, repairs, spec updates), long before its implementation merges. So with builds running side by side, a test that issue #7 just changed already expects #7's behavior while #9 is being scored on it (a referenced ID or `@golden`). Each time blindforge merges a holdout change for an issue, it records the IDs whose test code changed in `state/<app>.test-owners.json` (`{ "A12": { "issue": 7, "at": "…" } }`). While #7 is open:
+
+- other builds and every regression run still run those tests but leave them out of the verdict, the judge and the flaky ledger, and log `skipping 2 test(s) changed for unmerged #7: A1, A2`. #7's own build counts them as usual
+- the test writer and the judge working for another issue are told not to modify them, and if the writer changes one anyway, its test is put back to the base branch's version (with a warning in the log) before the holdout PR is opened, so builds can't ping-pong a shared test
+
+Once #7 is closed (its build merged), its entries stop excluding anything and are pruned. Open issues are read with one `gh issue list` per few minutes; if that fails, nothing is skipped. IDs come from the test titles: a test's code runs from its `test("<ID> …"` to the next test. A change outside every test (imports and helpers above the first test, or a shared helper file) is attributed to no ID, so it is neither recorded nor protected. `testOwners: false` turns all of this off.
+
 #### Narrowing the regression after a merge
 
 Running every test after every merge gets slow as the tests grow, and the next build waits for it. With `regressAfterMerge: "affected"` the run after a merge covers only:
@@ -399,6 +408,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `regressAfterMerge` | After an auto-merge and deploy, run a regression. `"affected"`: the merged spec's tests, tests the spec mentions, and `@golden`. `"full"` (or `true`): every test. `false` (default): none |
 | `fullRegressEvery` | With `regressAfterMerge: "affected"`, every this many merges run every test instead (default 5, 0 = only by hand or at the end of a queue) |
 | `regressSkipUnmerged` | Leave the tests of specs whose issue is still open out of a regression's verdict, issue and flaky ledger (default `true`; one `gh issue list` per run) |
+| `testOwners` | Record which open issue changed which hidden test (`state/<app>.test-owners.json`), leave those tests out of other builds' and regression verdicts until it merges, and keep other issues' test writers off them (default `true`) |
 | `regressTriage` | When a regression run fails, have the judge triage the failures: fix outdated tests in the holdout, open an issue per spec for regressions, open spec PRs (default `true`, `false` = only the regress issue; see "Triaging a failing regression") |
 | `regressTriageMaxIds` | Don't triage a regression run with more failures than this (default 60, `0` = no limit) |
 | `regressWorkers` | Playwright `--workers` for regression runs (a number or a percentage such as `"50%"`). Unset: the holdout's own setting |
