@@ -84,6 +84,8 @@ export function errorCause(m) {
 }
 
 const waitMs = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+// The implementing AI's own e2e commands, added up in the run file (recordAgentE2e in bin/blindforge.mjs)
+const agentE2eOf = (v) => ({ attempts: waitMs(v?.attempts), runs: waitMs(v?.runs), ms: waitMs(v?.ms) });
 
 // One run file → a normalized run
 //   attempts: implementation attempts ({ n, kind: agent|score, start, outcome: passed|failed|stopped|open, cause, incidents })
@@ -91,6 +93,8 @@ const waitMs = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
 //   judges:   [{ at, test, implementation, spec, unsure }]
 //   extensions: attempts granted beyond maxAttempts because the run was still improving
 //   slotWaitMs / heavyWaitMs: time waited for a build slot / heavy slots, in total (from the run file; 0 if it never waited)
+//   agentE2e: { attempts, runs, ms }: the implementing AI's attempts and the e2e commands it ran in them, with their time
+//             (from the run file; zeros for runs from before it was recorded)
 //   humanStops: [{ at, kind }], incidents: [{ at, kind: infra|stall|flaky }], mergedAt, stopped: infra|stall|other|null
 //   regress:  [{ scope: affected|full, start, end, waitMs }]: regression runs, standalone (`blindforge regress`) or after a
 //             merge (in the build's run file). From the `regress: … against` line to the end of the run; waitMs is the
@@ -105,7 +109,7 @@ export function parseRun(raw) {
     startedAt: ms(raw?.startedAt) ?? ms(events[0]?.at),
     finishedAt, done: raw?.stage === "done" || finishedAt !== null, result: raw?.result ?? null,
     attempts: [], phases: [], judges: [], humanStops: [], incidents: [], mergedAt: null, stopped: null, extensions: 0, regress: [],
-    slotWaitMs: waitMs(raw?.slotWaitMs), heavyWaitMs: waitMs(raw?.heavyWaitMs),
+    slotWaitMs: waitMs(raw?.slotWaitMs), heavyWaitMs: waitMs(raw?.heavyWaitMs), agentE2e: agentE2eOf(raw?.agentE2e),
     commit: typeof raw?.blindforgeCommit === "string" && raw.blindforgeCommit ? raw.blindforgeCommit : null,
   };
   let phase = null;
@@ -279,6 +283,11 @@ export function computeStats(rawRuns, { app, since, until = null, now = Date.now
     const ds = phaseList.filter((p) => p.phase === name).map((p) => p.end - p.start);
     phases[name] = { count: ds.length, totalMs: sum(ds), medianMs: median(ds) };
   }
+  // The implementing AI's own e2e commands (only runs that recorded them count toward attempts)
+  const e2eRuns = windowRuns.map((r) => r.agentE2e).filter((x) => x.attempts > 0);
+  const e2eAttempts = sum(e2eRuns.map((x) => x.attempts));
+  const e2eCount = sum(e2eRuns.map((x) => x.runs));
+  const agentE2e = { attempts: e2eAttempts, runs: e2eCount, totalMs: sum(e2eRuns.map((x) => x.ms)), perAttempt: e2eAttempts ? e2eCount / e2eAttempts : null };
 
   // Waits belong to the side of the run that stopped (an issue on both sides still has its waits counted)
   const allIssues = side ? [...byIssue].map(([n, list]) => issueSummary(n, list, { closedAt: ms(issueInfo.get(n)?.closedAt), now })) : issues;
@@ -311,6 +320,7 @@ export function computeStats(rawRuns, { app, since, until = null, now = Date.now
       incidents, judgeVerdicts: { runs: judges.length, ...verdicts },
     },
     phases,
+    agentE2e,
     humanWait: { count: waits.length, closed: closedWaits.length, totalMs: sum(closedWaits), medianMs: median(closedWaits), open: openWaits.length, openMs: sum(openWaits.map((w) => w.ms)), byKind: waitKinds },
     stoppedByInfra: { runs: stopped.infra + stopped.stall, ...stopped },
     slotWait: { build: slotWaits("slotWaitMs"), heavy: slotWaits("heavyWaitMs") },
@@ -368,6 +378,7 @@ export function renderStats(s) {
     const x = s.phases[p] ?? { count: 0, totalMs: 0, medianMs: null };
     row(p, `${dur(x.totalMs)} / ${dur(x.medianMs)} / ${x.count}`);
   }
+  if (s.agentE2e?.attempts) row("agent の e2e", `${s.agentE2e.runs} 回 / ${dur(s.agentE2e.totalMs)}（試行あたり ${s.agentE2e.perAttempt.toFixed(1)} 回）`);
   head("6. 人待ち（止まってから次の run かマージまで）");
   row("合計 / 中央値 / 件数", `${dur(s.humanWait.totalMs)} / ${dur(s.humanWait.medianMs)} / ${s.humanWait.closed}`);
   if (s.humanWait.open) row("まだ待っている", `${s.humanWait.open} 件（${dur(s.humanWait.openMs)}）`);

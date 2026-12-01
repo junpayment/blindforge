@@ -361,6 +361,21 @@ test("parseRun / computeStats: waits for build and heavy slots end the phase bef
   assert.match(renderStats(computeStats(ALL, { app: "sample-app", since: T0, now: NOW })), /heavy スロット\s+0s \/ - \/ 0/);
 });
 
+test("agent の e2e: the run files' agentE2e counts add up under the phases; runs without them don't count", () => {
+  const a = runFile("build", 21, 0, [[0, "issue #21: a thing"], [1, "attempt 1: agent is working…"]], { end: 10 });
+  a.agentE2e = { attempts: 2, runs: 9, ms: 9 * MIN };
+  const b = runFile("build", 22, 0, [[0, "issue #22: a thing"], [1, "attempt 1: agent is working…"]], { end: 10 });
+  b.agentE2e = { attempts: 1, runs: 3, ms: 3 * MIN };
+  const old = runFile("build", 23, 0, [[0, "issue #23: a thing"]], { end: 10 }); // from before it was recorded
+  assert.deepEqual(parseRun(old).agentE2e, { attempts: 0, runs: 0, ms: 0 });
+  assert.deepEqual(parseRun({ ...old, agentE2e: { attempts: "x", runs: -1 } }).agentE2e, { attempts: 0, runs: 0, ms: 0 });
+  const s = computeStats([a, b, old], { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual(s.agentE2e, { attempts: 3, runs: 12, totalMs: 12 * MIN, perAttempt: 4 });
+  assert.match(renderStats(s), /^5\. フェーズごと[^]*\n  agent の e2e\s+12 回 \/ 12m（試行あたり 4\.0 回）\n\n6\./m);
+  // Nothing recorded: no line
+  assert.doesNotMatch(renderStats(computeStats(ALL, { app: "sample-app", since: T0, now: NOW })), /agent の e2e/);
+});
+
 test("parseTime / parseArgs: --since and --until take an ISO date-time (local without a zone), a date or <N>d", () => {
   const now = Date.parse("2026-03-10T00:00:00Z");
   assert.equal(parseTime("2026-01-02T13:40", now, "--since"), new Date(2026, 0, 2, 13, 40).getTime());

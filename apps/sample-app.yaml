@@ -18,6 +18,8 @@ gatesCommand: pnpm exec playwright install chromium > /dev/null && pnpm lint && 
 # agentCheckCommand: pnpm lint && pnpm typecheck && pnpm test
 # agentE2eCommand: pnpm e2e
 # agentE2e: related
+# At most this many e2e commands per attempt for the implementing AI (0 = no limit); the gates verify the rest
+# agentE2eMaxRuns: 3
 # Must listen on 0.0.0.0:8787. Hidden tests reach it at http://localhost:8787.
 appCommand: pnpm build && pnpm start --host 0.0.0.0 --port 8787
 healthPath: /api/health
