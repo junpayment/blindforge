@@ -313,8 +313,14 @@ test("retryDecision: says when the test failed on a re-run in an earlier run of 
 test("gatesFeedback flags the tests that failed again on a re-run as real failures", () => {
   const confirmed = new Map([["e2e/profile.spec.ts › saves the display name", { attempt: 1, earlier: false }]]);
   const text = gatesFeedbackFromLog(`${vitestTimeout}\n${oneFailure}`, 10, { confirmedReal: confirmed });
-  assert.match(text, /These tests failed again on a re-run, so they are not flaky: your change broke them, even though you didn't touch their files/);
-  assert.match(text, /don't change or skip the tests:\n- e2e\/profile\.spec\.ts:54 › saves the display name$/);
+  assert.match(text, /These tests failed again on a re-run, so they are not flaky: your change made them fail, even though you didn't touch their files/);
+  assert.match(text, /fix the code so they pass again:\n- e2e\/profile\.spec\.ts:54 › saves the display name\n\n/);
+  // an app test the spec made outdated may be updated, citing the spec; never deleted or skipped
+  assert.match(text, /Don't change a test to make a wrong implementation pass\./);
+  assert.match(text, /contradicts this issue's spec \(or another spec on the base branch that is newer than what the test assumes\)/);
+  assert.match(text, /Never delete or skip a test\./);
+  assert.match(text, /`\/work\/\.blindforge-updated-app-tests`/);
+  assert.doesNotMatch(text, /don't change or skip the tests/);
   // no such sentence without confirmed tests, or when none of them failed this time
   assert.doesNotMatch(gatesFeedbackFromLog(oneFailure), /not flaky/);
   assert.doesNotMatch(gatesFeedbackFromLog(vitestTimeout, 10, { confirmedReal: confirmed }), /not flaky/);
