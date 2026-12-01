@@ -36,6 +36,22 @@ test("decideTriage: off, HARNESS only, too many, and the IDs to judge", () => {
   assert.deepEqual(decideTriage(["A1", "HARNESS", "A1", "C2"], { on: true, maxIds: 60 }), { ids: ["A1", "C2"], skip: null });
 });
 
+test("decideTriage: a run stopped early is triaged even over regressTriageMaxIds; a full run or the time limit is not", () => {
+  const many = Array.from({ length: 61 }, (_, i) => `B${i}`);
+  const on = { on: true, maxIds: 60 };
+  // --max-failures=60 with several workers ends at 61..60+workers failures
+  assert.equal(decideTriage(many, on, { stop: { reason: "max-failures" } }).ids.length, 61);
+  assert.equal(decideTriage(many, on, { stop: { reason: "ratio" } }).ids.length, 61);
+  for (const stop of [null, { reason: "time limit" }, { reason: "stopped" }]) {
+    const d = decideTriage(many, on, { stop });
+    assert.deepEqual(d.ids, []);
+    assert.match(d.skip, /61 failing tests is more than regressTriageMaxIds/);
+  }
+  // The other reasons still apply to a stopped run
+  assert.match(decideTriage(many, { on: false, maxIds: 60 }, { stop: { reason: "max-failures" } }).skip, /off/);
+  assert.match(decideTriage(["HARNESS"], on, { stop: { reason: "ratio" } }).skip, /HARNESS/);
+});
+
 test("specsOf: by the IDs the specs define, null when none does", () => {
   const m = specsOf(["A1", "C2", "B3", "Z9"], tests, specs);
   assert.equal(m.get("A1"), "specs/001-sign-in.md");

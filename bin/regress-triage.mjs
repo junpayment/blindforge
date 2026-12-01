@@ -13,7 +13,10 @@
 //   spec            a spec PR with the judge's corrected spec, left for a human to merge
 //   unsure          stays in the regress issue with the judge's question
 //
-// More than regressTriageMaxIds failures (default 60) are not triaged: something bigger broke.
+// More than regressTriageMaxIds failures (default 60) are not triaged: something bigger broke. Except a run that was
+// stopped early on purpose (regressMaxFailures or regressMaxFailureRatio, bin/regress-stop.mjs): the stop already
+// bounds what it saw (tests already running when it stops still finish, so it can end a few over the limit), and
+// the stop exists so those failures get triaged. A run that ran to the end (or hit its time limit) keeps the cap.
 // Pure functions; blindforge.mjs runs the judge, the writer, gh and git.
 
 import { guessSpec, withSpecLine } from "./flaky-spec.mjs";
@@ -34,13 +37,17 @@ export function triageSettings(app) {
   };
 }
 
+// Stop reasons (regressOutcome's stop.reason) that mean the run was stopped early on purpose
+export const EARLY_STOPS = ["max-failures", "ratio"];
+
 // Whether to triage these failing IDs (HARNESS, a run without a usable report, is never judged).
+// stop: regressOutcome's stop ({ reason }) or null. A run stopped early (EARLY_STOPS) is triaged whatever its count.
 // Returns { ids, skip }: skip is the reason for one log line and the regress issue when nothing is triaged
-export function decideTriage(failing, settings) {
+export function decideTriage(failing, settings, { stop = null } = {}) {
   const ids = [...new Set(failing)].filter((id) => id !== "HARNESS");
   if (!settings.on) return { ids: [], skip: "regressTriage is off" };
   if (ids.length === 0) return { ids: [], skip: failing.length ? "only HARNESS failed (no usable report)" : "nothing failed" };
-  if (settings.maxIds > 0 && ids.length > settings.maxIds) {
+  if (settings.maxIds > 0 && ids.length > settings.maxIds && !EARLY_STOPS.includes(stop?.reason)) {
     return { ids: [], skip: `${ids.length} failing tests is more than regressTriageMaxIds (${settings.maxIds}): something bigger broke, so the judge wasn't asked` };
   }
   return { ids, skip: null };

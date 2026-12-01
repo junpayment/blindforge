@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  cutShort, DEFAULT_MAX_FAILURE_RATIO, DEFAULT_MIN_TESTS_BEFORE_RATIO, failFastSettings, joinArgs, maxFailuresArg, ratioEnv,
+  cutShort, DEFAULT_IN_FLIGHT, DEFAULT_MAX_FAILURE_RATIO, DEFAULT_MIN_TESTS_BEFORE_RATIO, failFastSettings, inFlight, joinArgs, maxFailuresArg, ratioEnv,
   regressOutcome, stopLine, stopNote,
 } from "../bin/regress-stop.mjs";
 import { summarize } from "../bin/holdout-progress.mjs";
@@ -21,16 +21,30 @@ const ESC = "\u001b[31m";
 const MAX_ERR = { message: `${ESC}Testing stopped early after 3 maximum allowed failures.\u001b[39m` };
 const TIME_ERRS = [{ message: `${ESC}Timed out waiting 3420s for the test suite to run\u001b[39m` }, { message: `${ESC}Timed out waiting 3420s for the teardown for test suite to run\u001b[39m` }];
 
-test("failFastSettings: regressMaxFailures defaults to regressTriageMaxIds; the ratio to 0.5 after 50 tests", () => {
-  assert.deepEqual(failFastSettings({}), { maxFailures: 60, ratio: DEFAULT_MAX_FAILURE_RATIO, minTests: DEFAULT_MIN_TESTS_BEFORE_RATIO });
-  assert.equal(failFastSettings({ regressTriageMaxIds: 25 }).maxFailures, 25);
+test("inFlight: regressWorkers when it is a plain number, else DEFAULT_IN_FLIGHT", () => {
+  assert.equal(inFlight({}), DEFAULT_IN_FLIGHT);
+  assert.equal(inFlight({ regressWorkers: 4 }), 4);
+  assert.equal(inFlight({ regressWorkers: " 6 " }), 6);
+  for (const v of ["50%", 0, "0", -2, 1.5, "x"]) assert.equal(inFlight({ regressWorkers: v }), DEFAULT_IN_FLIGHT);
+});
+
+test("failFastSettings: regressMaxFailures defaults to regressTriageMaxIds minus the workers; the ratio to 0.5 after 50 tests", () => {
+  assert.deepEqual(failFastSettings({}), { maxFailures: 60 - DEFAULT_IN_FLIGHT, ratio: DEFAULT_MAX_FAILURE_RATIO, minTests: DEFAULT_MIN_TESTS_BEFORE_RATIO });
+  assert.equal(failFastSettings({ regressTriageMaxIds: 25 }).maxFailures, 20);
+  // regressWorkers as a plain number is what is subtracted; a percentage falls back to DEFAULT_IN_FLIGHT
+  assert.equal(failFastSettings({ regressWorkers: 3 }).maxFailures, 57);
+  assert.equal(failFastSettings({ regressWorkers: "8" }).maxFailures, 52);
+  assert.equal(failFastSettings({ regressWorkers: "50%" }).maxFailures, 55);
+  // At least 1 while the triage has a cap
+  assert.equal(failFastSettings({ regressTriageMaxIds: 3 }).maxFailures, 1);
+  assert.equal(failFastSettings({ regressTriageMaxIds: 2, regressWorkers: 10 }).maxFailures, 1);
   // regressTriageMaxIds 0 (no limit) means no early stop on the count either
   assert.equal(failFastSettings({ regressTriageMaxIds: 0 }).maxFailures, 0);
   // An explicit regressMaxFailures wins, and 0 turns it off
   assert.equal(failFastSettings({ regressTriageMaxIds: 25, regressMaxFailures: 100 }).maxFailures, 100);
   assert.equal(failFastSettings({ regressMaxFailures: 0 }).maxFailures, 0);
   // Anything else falls back to the default
-  for (const v of [-1, 1.5, "10", null]) assert.equal(failFastSettings({ regressMaxFailures: v }).maxFailures, 60);
+  for (const v of [-1, 1.5, "10", null]) assert.equal(failFastSettings({ regressMaxFailures: v }).maxFailures, 55);
   // The ratio: a share in (0, 1); 0 / false = off
   assert.equal(failFastSettings({ regressMaxFailureRatio: 0.8 }).ratio, 0.8);
   assert.equal(failFastSettings({ regressMaxFailureRatio: 0 }).ratio, 0);

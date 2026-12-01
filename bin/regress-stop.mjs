@@ -6,7 +6,10 @@
 // then refused anyway (more than regressTriageMaxIds failures). Now a regression run (`blindforge regress`, the run
 // at the end of a queue, the run after a merge) stops:
 //   - after regressMaxFailures failed tests (Playwright's --max-failures; a test counts once its last retry failed,
-//     a timed-out test counts as failed). Default: regressTriageMaxIds (60), so what is left can still be triaged
+//     a timed-out test counts as failed). Default: regressTriageMaxIds (60) minus the workers (regressWorkers when
+//     it is a plain number, else 5), at least 1: tests already running when the limit is hit still finish, so the
+//     run ends with up to that many more failures, and this keeps it under the triage's cap. A run stopped early is
+//     triaged even when it ends over the cap (decideTriage in bin/regress-triage.mjs)
 //   - once at least regressMinTestsBeforeRatio tests (default 50) finished and more than regressMaxFailureRatio
 //     (default 0.5) of them failed (reporter/progress-reporter.cjs stops Playwright as on Ctrl+C)
 // Either way Playwright still writes its report. The tests it didn't get to are "not run", never "failing":
@@ -18,14 +21,27 @@ import { triageSettings } from "./regress-triage.mjs";
 
 export const DEFAULT_MAX_FAILURE_RATIO = 0.5;
 export const DEFAULT_MIN_TESTS_BEFORE_RATIO = 50;
+// How many tests may still be running when --max-failures is hit, when regressWorkers doesn't say (a percentage, or
+// the holdout's own setting)
+export const DEFAULT_IN_FLIGHT = 5;
+
+// The workers of a regression run when regressWorkers is a plain number (5, "5"), else DEFAULT_IN_FLIGHT
+export function inFlight(app) {
+  const w = app?.regressWorkers;
+  if (Number.isInteger(w) && w > 0) return w;
+  if (typeof w === "string" && /^\d+$/.test(w.trim()) && Number(w.trim()) > 0) return Number(w.trim());
+  return DEFAULT_IN_FLIGHT;
+}
 
 const wholeAtLeast = (v, min) => Number.isInteger(v) && v >= min;
 
-// regressMaxFailures: whole number, 0 = no limit. Unset: regressTriageMaxIds (default 60; its 0 = no limit, so none here either)
+// regressMaxFailures: whole number, 0 = no limit. Unset: regressTriageMaxIds (default 60) minus inFlight(app), at least 1
+//   (regressTriageMaxIds 0 = no limit, so none here either)
 // regressMaxFailureRatio: a share in (0, 1), 0 or false = off. Unset: 0.5
 // regressMinTestsBeforeRatio: whole number ≥ 1. Unset: 50
 export function failFastSettings(app) {
-  const maxFailures = wholeAtLeast(app?.regressMaxFailures, 0) ? app.regressMaxFailures : triageSettings(app).maxIds;
+  const maxIds = triageSettings(app).maxIds;
+  const maxFailures = wholeAtLeast(app?.regressMaxFailures, 0) ? app.regressMaxFailures : maxIds > 0 ? Math.max(1, maxIds - inFlight(app)) : 0;
   const r = app?.regressMaxFailureRatio;
   const ratio = r === 0 || r === false ? 0 : typeof r === "number" && r > 0 && r < 1 ? r : DEFAULT_MAX_FAILURE_RATIO;
   const minTests = wholeAtLeast(app?.regressMinTestsBeforeRatio, 1) ? app.regressMinTestsBeforeRatio : DEFAULT_MIN_TESTS_BEFORE_RATIO;
