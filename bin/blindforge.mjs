@@ -54,7 +54,7 @@ import {
   referencedNote, regressWorkersArg, scopeLabel, scoreReferenced,
 } from "./regress-scope.mjs";
 import {
-  decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, sweepNote, testCauses, triageFixOwners, triageNames, triageSettings, triageTable,
+  decideTriage, knownCausesNote, parseRecentLog, regressionCauses, proposedSpecFile, regressNote, runTriage, specsOf, sweepNote, testCauses, triageFixOwners, triageNames, triageSettings, triageTable,
   unimplementedNote, unimplementedWriterNote,
 } from "./regress-triage.mjs";
 import { skipUnmerged, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
@@ -1070,7 +1070,7 @@ function recentChanges(ctx) {
 }
 
 // The regress triage (bin/regress-triage.mjs): the judge looks at the failing IDs in batches, against the base branch
-// and every spec. Outdated tests are fixed in the holdout and run again, regressions become app issues (one per spec),
+// and every spec. Outdated tests are fixed in the holdout and run again, regressions become app issues (one per cause),
 // spec problems become spec PRs, the rest stays in the regress issue. Returns runTriage's outcome, { skip } when
 // nothing was triaged, or null when triage is off.
 // The judge and the test writer take no heavy slot; the re-run of the fixed tests takes one, like any holdout run
@@ -1100,14 +1100,16 @@ function triageRegress(ctx, failing, { sha, tests, regressIssue, workers, stop =
   if (unimplemented.length) log(`regress triage: not in effect yet (issue open): ${unimplemented.map((s) => `${s.file} (#${s.issue})`).join(", ")}`);
   const note = [regressNote({ sha, base, ...recentChanges(ctx) }), unimplementedNote(unimplemented)].filter(Boolean).join("\n\n");
   const fetchHoldout = () => sh("git", ["-C", ctx.holdout, "fetch", "-q", "origin", base], { timeout: CLONE_TIMEOUT_MS });
+  // The open regression issues and their causes: the judge reuses their words, and IDs of the same bug go to them
+  const existing = regressionCauseList(app);
   return runTriage({
-    ids: decision.ids, failing, specOf, log, unimplemented,
+    ids: decision.ids, failing, specOf, log, unimplemented, existing, specFiles,
     issueContext: { sha, base, regressIssue, mark: FACTORY_MARK },
-    judge: (batch, n) => askJudge(ctx, batch.ids, {
+    judge: (batch, n, { causes = [] } = {}) => askJudge(ctx, batch.ids, {
       dirName: triageNames(runId, n).dir,
       specFile: batch.specs[0] ?? "specs/",
       history: `- regression run on ${base} at ${sha}: failed ${batch.ids.join(", ")}`,
-      regressNote: note,
+      regressNote: [note, knownCausesNote(existing, causes)].filter(Boolean).join("\n\n"),
     }).verdict,
     // Each batch's fix starts from the holdout's base branch, which has the earlier batches' fixes merged
     // The writer also sweeps the suite for tests outdated by the same causes; those come back as { swept } and run again
@@ -1141,6 +1143,12 @@ function triageRegress(ctx, failing, { sha, tests, regressIssue, workers, stop =
       // Its IDs become the issue's in the ledger at once, so the next regression run skips them
       if (n) noteRegressionOwners(app, [{ issue: n, ids }]);
       return n;
+    },
+    // An open regression issue with the same cause: its IDs are added in a comment (an `IDs:` line the reader picks up)
+    commentIssue: ({ issue, body, ids }) => {
+      sh("gh", ["issue", "comment", String(issue), "-R", app.repo, "--body", body]);
+      noteRegressionOwners(app, [{ issue, ids }]);
+      return issue;
     },
     proposeSpec: ({ items, verdict, n }) => proposeRegressSpecChange(ctx, items, verdict, {
       dir: join(ctx.reportRoot, triageNames(runId, n).dir), branch: triageNames(runId, n).specBranch, sha, specFiles, regressIssue,
@@ -1271,23 +1279,31 @@ const knownRegressionsCache = new Map();
 function syncKnownRegressions(app) {
   const hit = knownRegressionsCache.get(app.repo);
   if (hit && Date.now() - hit.at < OPEN_ISSUES_TTL_MS) return hit.issues;
-  let found;
+  let found, list;
   try {
-    found = knownRegressions(JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--limit", "200",
-      "--search", '"regression on" in:title', "--json", "number,title,body,comments"])), { mark: FACTORY_MARK });
+    list = JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--limit", "200",
+      "--search", '"regression on" in:title', "--json", "number,title,body,comments"]));
+    found = knownRegressions(list, { mark: FACTORY_MARK });
   } catch (e) {
     log(`Could not list the open regression issues: ${e.message.split("\n")[0]}`);
-    knownRegressionsCache.set(app.repo, { at: Date.now(), issues: hit?.issues ?? new Set() });
+    knownRegressionsCache.set(app.repo, { at: Date.now(), issues: hit?.issues ?? new Set(), causes: hit?.causes ?? [] });
     return hit?.issues ?? new Set();
   }
   const issues = new Set(found.map((r) => r.issue));
-  knownRegressionsCache.set(app.repo, { at: Date.now(), issues });
+  // Their causes too, so the regress triage adds IDs of the same bug to them instead of filing it again
+  knownRegressionsCache.set(app.repo, { at: Date.now(), issues, causes: regressionCauses(list, { mark: FACTORY_MARK }) });
   noteRegressionOwners(app, found);
   return issues;
 }
 
 // The open regression issues' numbers as last read (for the log lines)
 const regressionIssues = (app) => knownRegressionsCache.get(app.repo)?.issues ?? new Set();
+
+// The open regression issues' causes ([{ issue, title, cause }], regressionCauses) as last read
+function regressionCauseList(app) {
+  syncKnownRegressions(app);
+  return knownRegressionsCache.get(app.repo)?.causes ?? [];
+}
 
 // Record regressions ([{ issue, ids }]) in the ledger, keeping IDs another open issue owns. Best effort
 function noteRegressionOwners(app, regressions) {
