@@ -1015,7 +1015,7 @@ async function regress(appName, { affected, merged } = {}) {
     // Ask the judge about the failures (regressTriage), then put what came of it into the issue's body
     let triage;
     try {
-      triage = triageRegress(ctx, failing, { sha, tests, regressIssue: issue, workers });
+      triage = triageRegress(ctx, failing, { sha, tests, regressIssue: issue, workers, stop });
     } catch (e) {
       log(`regress triage: stopped: ${e.message.split("\n")[0]}`);
       triage = { skip: `the triage stopped (${e.message.split("\n")[0]})` };
@@ -1068,10 +1068,11 @@ function recentChanges(ctx) {
 // spec problems become spec PRs, the rest stays in the regress issue. Returns runTriage's outcome, { skip } when
 // nothing was triaged, or null when triage is off.
 // The judge and the test writer take no heavy slot; the re-run of the fixed tests takes one, like any holdout run
-function triageRegress(ctx, failing, { sha, tests, regressIssue, workers }) {
+function triageRegress(ctx, failing, { sha, tests, regressIssue, workers, stop = null }) {
   const { app } = ctx;
   const settings = triageSettings(app);
-  const decision = decideTriage(failing, settings);
+  // A run stopped early (regressMaxFailures / the ratio) is triaged even a few over regressTriageMaxIds
+  const decision = decideTriage(failing, settings, { stop });
   if (!settings.on) return null;
   if (decision.skip) {
     log(`regress triage: ${decision.skip}`);
