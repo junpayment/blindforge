@@ -57,6 +57,7 @@ import {
   decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, triageNames, triageSettings, triageTable,
 } from "./regress-triage.mjs";
 import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
+import { isSpecFile, mergeIds, nextSpecNumber, otherSpecPrs, specBranch, specTextIds, takenByOpenPrs } from "./open-spec-prs.mjs";
 import { blindforgeCommit } from "./stats.mjs";
 import {
   acquireSlot, acquireSlotSync, describeHolders, HEAVY_PREFIX, heavyCount, heavyDisabled, SLOT_COMMANDS, slotCount, slotsDisabled,
@@ -224,27 +225,38 @@ function usedHoldoutIds(app, dir) {
 
 // IDs used by existing specs (acceptance criteria tables, gates sections included), plus IDs on lines marked as retired (or 欠番).
 // Even if the holdout has no test for them yet, reusing another spec's ID makes the factory think "the test already exists"
-// Only NNN-<name>.md files under specs/ are specs. Others (a README with example tables, notes) are ignored
-const isSpecFile = (name) => /^\d+-.+\.md$/.test(name);
-
 function usedSpecIds(workspace, exceptFile) {
   const dir = join(workspace, "specs");
-  const ids = new Set();
   if (!existsSync(dir)) return [];
-  for (const name of readdirSync(dir)) {
-    if (!isSpecFile(name) || join("specs", name) === exceptFile) continue;
-    const text = readFileSync(join(dir, name), "utf8");
-    const { holdoutIds, gateIds } = acceptanceIds(text);
-    for (const id of [...holdoutIds, ...gateIds]) ids.add(id);
-    for (const line of text.split("\n").filter((l) => l.includes("欠番") || /retired/i.test(l))) {
-      for (const m of line.matchAll(/\b([A-Z]\d+)\b/g)) ids.add(m[1]);
-    }
-  }
-  return [...ids];
+  return mergeIds(...readdirSync(dir)
+    .filter((name) => isSpecFile(name) && join("specs", name) !== exceptFile)
+    .map((name) => specTextIds(readFileSync(join(dir, name), "utf8"))));
 }
-const usedIdsFor = (app, issue, workspace, exceptFile) =>
-  [...new Set([...usedHoldoutIds(app, join(ROOT, "work", app.name, `spec-issue-${issue}-holdout`)), ...usedSpecIds(workspace, exceptFile)])]
-    .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+
+// IDs and spec file numbers taken by the other open spec PRs (not merged yet, so not on the base branch).
+// Without them, specs drafted before any is merged would all pick the same file number and the same IDs.
+// If gh fails, warn and go on with the base branch only
+function openSpecPrsTaken(app, issue) {
+  try {
+    const prs = otherSpecPrs(JSON.parse(sh("gh", ["pr", "list", "-R", app.repo, "--state", "open", "--limit", "200",
+      "--json", "number,headRefName,files"])), issue);
+    const specs = prs.flatMap((pr) => (pr.files ?? []).map((f) => f.path).filter((f) => f.startsWith("specs/"))
+      .map((file) => ({
+        file,
+        text: sh("gh", ["api", "-H", "Accept: application/vnd.github.raw",
+          `repos/${app.repo}/contents/${file.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(pr.headRefName)}`]),
+      })));
+    const taken = takenByOpenPrs(specs);
+    if (prs.length) log(`Other open spec PRs (${prs.map((p) => `#${p.number}`).join(", ")}) take spec numbers ${taken.numbers.join(", ") || "(none)"} and ${taken.ids.length} ID(s)`);
+    return taken;
+  } catch (e) {
+    log(`Could not read the other open spec PRs, so only the base branch and the holdout are checked for used IDs: ${e.message.split("\n")[0]}`);
+    return { ids: [], numbers: [] };
+  }
+}
+
+const usedIdsFor = (app, issue, workspace, exceptFile, openIds = []) =>
+  mergeIds(usedHoldoutIds(app, join(ROOT, "work", app.name, `spec-issue-${issue}-holdout`)), usedSpecIds(workspace, exceptFile), openIds);
 
 // Acceptance criteria IDs in the spec that are already in use (they would collide with another test's ID)
 function idCollisions(specPath, usedIds) {
@@ -253,7 +265,7 @@ function idCollisions(specPath, usedIds) {
 }
 const collisionWarning = (ids) =>
   ids.length
-    ? `⚠️ **Acceptance criteria IDs collide with existing specs, holdout tests, or retired IDs: ${ids.join(", ")}**. As is, blindforge will assume the tests already exist and won't write new ones. Change the IDs (or point this out in a PR comment and blindforge will fix it).\n\n`
+    ? `⚠️ **Acceptance criteria IDs collide with existing specs, other open spec PRs, holdout tests, or retired IDs: ${ids.join(", ")}**. As is, blindforge will assume the tests already exist and won't write new ones. Change the IDs (or point this out in a PR comment and blindforge will fix it).\n\n`
     : "";
 
 // Failure in the factory's infrastructure (network, Docker, etc.). Stop without using up the AI's attempts
@@ -1867,7 +1879,7 @@ const FACTORY_MARK = "<!-- blindforge -->";
 async function spec(appName, issue) {
   const app = loadApp(appName);
   if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY) throw new Error("CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY is not set");
-  const branch = `spec/issue-${issue}`;
+  const branch = specBranch(issue);
   const prs = JSON.parse(sh("gh", ["pr", "list", "-R", app.repo, "--head", branch, "--state", "all",
     "--json", "number,url,state"]));
   const open = prs.find((p) => p.state === "OPEN");
@@ -1908,7 +1920,7 @@ async function specRevise(app, issue, pr) {
   const ctx = {
     app, issue, title: issueJson.title,
     project: `blindforge-${app.name}-spec-${issue}`,
-    branch: `spec/issue-${issue}`,
+    branch: specBranch(issue),
     workspace: join(ROOT, "work", app.name, `spec-issue-${issue}`),
     reportDir: join(ROOT, "reports", app.name, `issue-${issue}`, `spec-revise-${runIdNow()}`),
   };
@@ -1918,7 +1930,7 @@ async function specRevise(app, issue, pr) {
   log(`Revising ${specFile} per ${comments.length} unaddressed comment(s) on spec PR ${pr.url}`);
 
   const text = comments.map((c, i) => `${i + 1}. (${c.where})\n${c.body.trim().replace(/^/gm, "   ")}`).join("\n\n");
-  const usedIds = usedIdsFor(app, issue, ctx.workspace, specFile);
+  const usedIds = usedIdsFor(app, issue, ctx.workspace, specFile, openSpecPrsTaken(app, issue).ids);
   runAgent(ctx, render("spec-revise.md", { issue, title: issueJson.title, specFile, comments: text, usedIds: usedIds.join(", ") || "(none)" }), 1);
 
   // Commit only that spec file. Discard any other changes
@@ -1968,7 +1980,7 @@ async function specDraft(app, issue) {
   const ctx = {
     app, issue, title: issueJson.title,
     project: `blindforge-${app.name}-spec-${issue}`,
-    branch: `spec/issue-${issue}`,
+    branch: specBranch(issue),
     workspace: join(ROOT, "work", app.name, `spec-issue-${issue}`),
     reportDir: join(ROOT, "reports", app.name, `issue-${issue}`, `spec-${runId}`),
   };
@@ -1982,8 +1994,13 @@ async function specDraft(app, issue) {
   sh("git", ["-C", ctx.workspace, "config", "user.name", "blindforge"]);
   sh("git", ["-C", ctx.workspace, "config", "user.email", "blindforge@localhost"]);
 
-  const usedIds = usedIdsFor(app, issue, ctx.workspace);
-  runAgent(ctx, render("spec.md", { issue, title: issueJson.title, body: issueJson.body, usedIds: usedIds.join(", ") || "(none)" }), 1);
+  const taken = openSpecPrsTaken(app, issue);
+  const usedIds = usedIdsFor(app, issue, ctx.workspace, undefined, taken.ids);
+  const specsDir = join(ctx.workspace, "specs");
+  const specNumber = nextSpecNumber(existsSync(specsDir) ? readdirSync(specsDir) : [], taken.numbers);
+  runAgent(ctx, render("spec.md", {
+    issue, title: issueJson.title, body: issueJson.body, usedIds: usedIds.join(", ") || "(none)", specNumber,
+  }), 1);
 
   // Commit only new files under specs/. Discard any other changes
   const git = (...a) => sh("git", ["-C", ctx.workspace, ...a]);
@@ -1998,7 +2015,9 @@ async function specDraft(app, issue) {
   git("add", "--", ...added);
   git("commit", "-q", "-m", `spec: issue #${issue} ${ctx.title}`);
   const collisions = added.flatMap((f) => idCollisions(join(ctx.workspace, f), usedIds));
-  if (collisions.length) log(`Acceptance criteria IDs collide with existing holdout tests: ${collisions.join(", ")}`);
+  if (collisions.length) log(`Acceptance criteria IDs collide with existing specs, open spec PRs or holdout tests: ${collisions.join(", ")}`);
+  const offNumber = added.filter((f) => !f.split("/").pop().startsWith(`${specNumber}-`));
+  if (offNumber.length) log(`The spec file does not use the number ${specNumber} it was given: ${offNumber.join(", ")}`);
 
   const summary = readFileSync(join(ctx.reportDir, "agent.log"), "utf8").split("\n--- stderr ---")[0].trim();
   const url = openPr(ctx, {
