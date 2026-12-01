@@ -57,9 +57,10 @@ import {
   decideTriage, knownCausesNote, parseRecentLog, regressionCauses, proposedSpecFile, regressNote, runTriage, specsOf, sweepNote, testCauses, triageFixOwners, triageNames, triageSettings, triageTable,
   unimplementedNote, unimplementedWriterNote,
 } from "./regress-triage.mjs";
-import { skipUnmerged, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
+import { skipUnmerged, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedNote, withExcluded } from "./unmerged-specs.mjs";
 import { failFastSettings, joinArgs, maxFailuresArg, ratioEnv, regressOutcome, stopLine, stopNote } from "./regress-stop.mjs";
 import { summarize as summarizeProgress } from "./holdout-progress.mjs";
+import { exclusionLine, runExclusion } from "./run-exclusion.mjs";
 import {
   changedTestIds, excludedByOwners, knownRegressions, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners,
   recordRegressionOwners, restoreTests, skipLines,
@@ -964,6 +965,11 @@ async function regress(appName, { affected, merged } = {}) {
   for (const line of skipLines(owned, { regressions: regressionIssues(app) })) log(`regress: ${line}`);
   for (const [id, issue] of owned) if (!unmerged.has(id)) unmerged.set(id, issue);
   ctx.notFlaky = new Set(unmerged.keys());
+  // All of them are left out of the run itself (--grep-invert, bin/run-exclusion.mjs): run, they would only use up
+  // --max-failures and time on failures that don't count. The split after the run stays as a safety net
+  const exclusion = runExclusion(unmerged);
+  const excludedLine = exclusionLine(exclusion);
+  if (excludedLine) log(`regress: ${excludedLine}`);
   const workers = regressWorkersArg(app);
   // Stop early when something big broke (regressMaxFailures, regressMaxFailureRatio; bin/regress-stop.mjs).
   // Only here: the triage's re-run and a build's runs still run every test they select
@@ -972,7 +978,7 @@ async function regress(appName, { affected, merged } = {}) {
   const runName = affected ? "`blindforge regress`, affected tests only" : "`blindforge regress`, all tests";
   log(`regress: ${affected ? scope.label : "every hidden test"} against ${app.repo}@${sha}${args ? ` (${args})` : ""}`);
   try {
-    const { summary: reported } = runHoldout(ctx, { ...scope, ...(args ? { args } : {}), env: ratioEnv(failFast) });
+    const { summary: reported } = runHoldout(ctx, { ...scope, ...(args ? { args } : {}), env: { ...ratioEnv(failFast), ...exclusion.env } });
     // Tests Playwright never got to (stopped early, or the time limit) are "not run", not failing
     let report = null;
     try { report = JSON.parse(readFileSync(join(ctx.reportDir, "report.json"), "utf8")); } catch { /* summarize already said HARNESS */ }
@@ -988,7 +994,9 @@ async function regress(appName, { affected, merged } = {}) {
     if (stop) log(stopLine(stop));
     // A run that left tests out shows nothing about them, so it never counts as a pass
     if (!affected) noteFullRegress(app.name, { passed: failing.length === 0 && !notRun.length });
-    const skippedNote = unmergedNote(split);
+    // Tests excluded from the run aren't in the report, so the note counts them from the exclusion (plus any the
+    // post-filter still dropped)
+    const skippedNote = unmergedNote(withExcluded(split, exclusion.ids, unmerged), { excluded: exclusion.ids.length > 0 });
     if (skippedNote) log(`regress: ${skippedNote}`);
     const tests = reportTests(join(ctx.reportDir, "report.json"));
     const specOf = (id) => tests.find((t) => t.id === id)?.file?.match(/(\d{3})-/)?.[1];
@@ -1418,11 +1426,15 @@ function scoreNow(ctx, { skipGates = false } = {}) {
   if (!skipGates && !runGatesRetryingUnrelated(ctx)) {
     return { gates: false, passed: false, empty: false, ids: [], failures: gatesFeedbackFromLog(readGatesLog(ctx), 10, { confirmedReal: ctx.confirmedReal }) };
   }
-  // Tests another open issue changed (bin/test-owners.mjs) run, but don't count: they expect that issue's behavior
+  // Tests another open issue changed (bin/test-owners.mjs) don't count: they expect that issue's behavior. They are
+  // left out of the run itself (--grep-invert, bin/run-exclusion.mjs); the split below is the safety net
   const excluded = ownedExclusions(ctx);
   for (const line of skipLines(excluded, { regressions: regressionIssues(ctx.app) })) log(`holdout: ${line}`);
+  const exclusion = runExclusion(excluded);
+  const excludedLine = exclusionLine(exclusion);
+  if (excludedLine) log(`holdout: ${excludedLine}`);
   const scope = buildScope(ctx);
-  const run = runHoldout({ ...ctx, notFlaky: new Set(excluded.keys()) }, scope);
+  const run = runHoldout({ ...ctx, notFlaky: new Set(excluded.keys()) }, { ...scope, env: exclusion.env });
   const summary = splitExcluded(run.summary, excluded).counted;
   const empty = summary.length === 0;
   const passed = summary.every((x) => x.status === "passed");
@@ -1452,7 +1464,12 @@ function preMergeFullRun(ctx, scope, excluded) {
   const unmerged = skipUnmerged(ctx.app) ? openSpecIds(ctx.app, ctx.workspace, ctx.issue) : new Map();
   const skip = new Map([...unmerged, ...excluded]);
   const workers = regressWorkersArg(ctx.app);
-  const run = runHoldout({ ...ctx, notFlaky: new Set(skip.keys()) }, { label: "every hidden test, before the merge (preMergeFullRegress)", ...(workers ? { args: workers } : {}) });
+  const exclusion = runExclusion(skip);
+  const excludedLine = exclusionLine(exclusion);
+  if (excludedLine) log(`holdout: pre-merge full run: ${excludedLine}`);
+  const run = runHoldout({ ...ctx, notFlaky: new Set(skip.keys()) }, {
+    label: "every hidden test, before the merge (preMergeFullRegress)", ...(workers ? { args: workers } : {}), env: exclusion.env,
+  });
   const { failing, outside } = preMergeFailures({ summary: run.summary, scopeIds: scope.ids ?? [], excluded: skip });
   writeFileSync(join(ctx.reportDir, "pre-merge-full.json"), JSON.stringify({ failing, outside, skipped: [...skip.keys()] }));
   if (!failing.length) {

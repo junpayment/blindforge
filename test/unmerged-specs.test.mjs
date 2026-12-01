@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { skipUnmerged, specIssue, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedNote } from "../bin/unmerged-specs.mjs";
+import { skipUnmerged, specIssue, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedNote, withExcluded } from "../bin/unmerged-specs.mjs";
 
 const spec = (issue, ids, { gates = [] } = {}) => [
   "# A feature",
@@ -86,4 +86,16 @@ test("unimplementedSpecs lists the specs whose issue is open, with their number"
     { file: "specs/notes.md", num: null, issue: 5 },
   ]);
   assert.deepEqual(unimplementedSpecs({ specs, openIssues: [] }), []);
+});
+
+test("tests excluded from the run count in the note, once, and say they were excluded", () => {
+  const unmerged = new Map([["A1", 4], ["A2", 4], ["B1", 7]]);
+  // The post-filter still dropped A1 (it ran anyway); A2 and B1 were left out of the run
+  const split = splitUnmerged([{ id: "A1", status: "failed" }, { id: "C1", status: "passed" }], unmerged);
+  const merged = withExcluded(split, ["A1", "A2", "B1"], unmerged);
+  assert.deepEqual(merged.skipped.map((x) => x.id), ["A1", "A2", "B1"]);
+  assert.deepEqual(merged.issues, [4, 7]);
+  assert.equal(unmergedNote(merged, { excluded: true }), "3 tests of unmerged issues (#4, #7) excluded from the run");
+  assert.equal(unmergedNote(withExcluded(splitUnmerged([], unmerged), [], unmerged), { excluded: true }), "");
+  assert.equal(unmergedNote(split), "1 test of unmerged issue (#4) skipped from the verdict");
 });
