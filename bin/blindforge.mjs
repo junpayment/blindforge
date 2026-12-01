@@ -54,9 +54,10 @@ import {
   referencedNote, regressWorkersArg, scopeLabel, scoreReferenced,
 } from "./regress-scope.mjs";
 import {
-  decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, sweepNote, testCauses, triageNames, triageSettings, triageTable,
+  decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, sweepNote, testCauses, triageFixOwners, triageNames, triageSettings, triageTable,
+  unimplementedNote, unimplementedWriterNote,
 } from "./regress-triage.mjs";
-import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
+import { skipUnmerged, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
 import { failFastSettings, joinArgs, maxFailuresArg, ratioEnv, regressOutcome, stopLine, stopNote } from "./regress-stop.mjs";
 import { summarize as summarizeProgress } from "./holdout-progress.mjs";
 import {
@@ -953,6 +954,10 @@ async function regress(appName, { affected, merged } = {}) {
   // Tests of specs whose issue is still open (a build in progress merged them into the holdout; the implementation
   // isn't on the base branch yet) run, but are left out of the verdict, the issue and the flaky ledger
   const unmerged = skipUnmerged(app) ? openSpecIds(app, ctx.workspace, merged) : new Map();
+  // Specs merged but not implemented yet: the triage judges against the behaviour before them (bin/regress-triage.mjs)
+  ctx.unimplemented = openSpecList(app, ctx.workspace, merged);
+  // Tests an earlier triage fix already changed to such a spec's behaviour become its issue's in the ledger
+  noteTriageFixOwners(ctx);
   // Tests an open issue's build changed (bin/test-owners.mjs) expect that issue's behavior: left out the same way
   const owned = ownedExclusions(ctx, { merged });
   for (const line of skipLines(owned)) log(`regress: ${line}`);
@@ -1089,10 +1094,13 @@ function triageRegress(ctx, failing, { sha, tests, regressIssue, workers, stop =
   const specOf = specsOf(decision.ids, tests, specs);
   const runId = basename(ctx.reportRoot);
   const base = app.baseBranch;
-  const note = regressNote({ sha, base, ...recentChanges(ctx) });
+  // Specs merged but not implemented yet: the judge is told, and verdicts that rest on them are dropped (runTriage)
+  const unimplemented = ctx.unimplemented ?? [];
+  if (unimplemented.length) log(`regress triage: not in effect yet (issue open): ${unimplemented.map((s) => `${s.file} (#${s.issue})`).join(", ")}`);
+  const note = [regressNote({ sha, base, ...recentChanges(ctx) }), unimplementedNote(unimplemented)].filter(Boolean).join("\n\n");
   const fetchHoldout = () => sh("git", ["-C", ctx.holdout, "fetch", "-q", "origin", base], { timeout: CLONE_TIMEOUT_MS });
   return runTriage({
-    ids: decision.ids, failing, specOf, log,
+    ids: decision.ids, failing, specOf, log, unimplemented,
     issueContext: { sha, base, regressIssue, mark: FACTORY_MARK },
     judge: (batch, n) => askJudge(ctx, batch.ids, {
       dirName: triageNames(runId, n).dir,
@@ -1108,6 +1116,7 @@ function triageRegress(ctx, failing, { sha, tests, regressIssue, workers, stop =
       return fixTestsFromJudge(ctx, items, join(ctx.reportRoot, names.dir), n, {
         branch: names.branch, from: `origin/${base}`, mustHave: items.map((x) => x.id), causes,
         about: batch.specs.join(", ") || "the specs", label: `regress ${sha}`, ref: `regress ${app.repo}@${sha}`,
+        extraNote: unimplementedWriterNote(unimplemented),
       });
     },
     // Once more, with every fix merged, against the same base branch
@@ -1177,6 +1186,37 @@ function openSpecIds(app, workspace, merged) {
     return new Map();
   }
   return unmergedIds({ specs, openIssues: open.filter((n) => String(n) !== String(merged)) });
+}
+
+// The specs on the base branch whose issue is still open (merged, not implemented): [{ file, num, issue }]. [] when gh
+// fails (then nothing is marked, as before)
+function openSpecList(app, workspace, merged) {
+  const open = openIssues(app);
+  if (!open) return [];
+  return unimplementedSpecs({ specs: appSpecs(workspace), openIssues: open.filter((n) => String(n) !== String(merged)) });
+}
+
+// Tests a merged regress triage fix changed to the behaviour of a spec that isn't implemented yet (its finding or
+// cause cites the spec): recorded in the test-owners ledger as that spec's issue's, so regression runs skip them until
+// it merges, and its build scores them. Only IDs the ledger doesn't have yet. Best effort: one gh call
+const TRIAGE_FIX_PRS = 50;
+function noteTriageFixOwners(ctx) {
+  const { app } = ctx;
+  if (!testOwnersOn(app) || !ctx.unimplemented?.length) return;
+  try {
+    const prs = JSON.parse(sh("gh", ["pr", "list", "-R", app.holdoutRepo, "--state", "merged", "--limit", String(TRIAGE_FIX_PRS),
+      "--search", '"fix tests flagged by the judge (regress" in:title', "--json", "number,title,body"]));
+    const owners = readOwners(app.name, { stateDir: STATE_DIR });
+    const found = [...triageFixOwners(prs, ctx.unimplemented)].filter(([id]) => !owners[id]);
+    const per = new Map();
+    for (const [id, issue] of found) per.set(issue, [...(per.get(issue) ?? []), id]);
+    for (const [issue, ids] of per) {
+      const recorded = recordOwners(app.name, issue, ids, { stateDir: STATE_DIR });
+      if (recorded.length) log(`regress: ${recorded.length} test(s) a triage fix changed to the behaviour of unimplemented #${issue}'s spec, recorded as #${issue}'s until it merges: ${recorded.join(", ")}`);
+    }
+  } catch (e) {
+    log(`regress: could not look for triage fixes to unimplemented specs: ${e.message.split("\n")[0]}`);
+  }
 }
 
 // The app repo's open issue numbers, or null when gh fails. Cached for a few minutes, so a build that scores (and asks
@@ -1855,7 +1895,7 @@ function copyFailureAttachments(reportDir, dir, ids) {
 // (noteOwners), so the re-score runs them too
 function fixTestsFromJudge(ctx, items, dir, n = 1, {
   branch = judgeCallNames(ctx.issue, n).branch, from, mustHave = ctx.target?.ids ?? [], about = ctx.target?.file,
-  label = `issue #${ctx.issue}`, ref = `${ctx.app.repo}#${ctx.issue}`, causes = [],
+  label = `issue #${ctx.issue}`, ref = `${ctx.app.repo}#${ctx.issue}`, causes = [], extraNote = "",
 } = {}) {
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch, ...(from ? [from] : [])]);
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(dir, "writer"), branch };
@@ -1863,7 +1903,7 @@ function fixTestsFromJudge(ctx, items, dir, n = 1, {
   const findings = items.map((x) => `- **${x.id}**: ${x.toWriter}`).join("\n");
   rmSync(join(ctx.holdout, UPDATED_TESTS_FILE), { force: true });
   runAgent(wctx, render("holdout-fix.md", {
-    findings, protectedNote: ownedNote(ctx), sweepNote: sweepNote(causes, UPDATED_TESTS_FILE),
+    findings, protectedNote: [ownedNote(ctx), extraNote].filter(Boolean).join("\n\n"), sweepNote: sweepNote(causes, UPDATED_TESTS_FILE),
   }), "judge", "holdout-writer");
   const swept = causes.length ? takeUpdatedTests(ctx, { ownIds: [...new Set([...items.map((x) => x.id), ...mustHave])] }) : [];
   rmSync(join(ctx.holdout, UPDATED_TESTS_FILE), { force: true });
@@ -1883,6 +1923,8 @@ function fixTestsFromJudge(ctx, items, dir, n = 1, {
     `🤖 The judge found that these tests didn't check what ${about} says. The test writer fixed them against the spec (it never saw the implementation).`,
     "",
     findings,
+    // The causes stay in the PR, so a cause that turns out to be an unimplemented spec can be traced (triageFixOwners)
+    ...(causes.length ? ["", `Causes: ${causes.join("; ")}`] : []),
     ...(swept.length ? ["", `It also updated other tests outdated by the same cause: ${swept.join(", ")}.`] : []),
   ].join("\n"), { extraIds: swept }) !== null;
   return { ok: merged, swept: merged ? swept : [] };

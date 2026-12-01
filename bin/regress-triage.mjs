@@ -13,6 +13,9 @@
 //   spec            a spec PR with the judge's corrected spec, left for a human to merge
 //   unsure          stays in the regress issue with the judge's question
 //
+// Specs merged but not implemented yet (issue open) are not in effect: the judge is told so, and a test or implementation
+// verdict that still rests on one becomes unsure (guardUnimplemented).
+//
 // More than regressTriageMaxIds failures (default 60) are not triaged: something bigger broke. Except a run that was
 // stopped early on purpose (regressMaxFailures or regressMaxFailureRatio, bin/regress-stop.mjs): the stop already
 // bounds what it saw (tests already running when it stops still finish, so it can end a few over the limit), and
@@ -190,6 +193,112 @@ export function regressNote({ sha, base, commits = [], since = null }) {
   ].join("\n");
 }
 
+// ---- Specs that are merged but not implemented yet ----
+// A spec PR merges before its build, so the base branch can hold specs whose issue is still open. Their own tests are
+// already left out of the run (bin/unmerged-specs.mjs), but the judge reads every spec, and a later spec's table of
+// changes to earlier criteria reads like the current behaviour. So the judge is told which specs aren't in effect yet,
+// and a verdict that still rests on one is dropped: a `test` verdict whose cause cites it (the writer would rewrite
+// older tests to behaviour the app doesn't have yet, and sweep others too), or an `implementation` verdict that cites
+// it (a bogus "regression" whose suspect is the unimplemented spec). unimplemented: [{ file, num, issue }]
+// (unimplementedSpecs)
+
+// Whether text cites this spec: its file name ("specs/014-x.md", "014-x"), or "spec 14" / "Spec 014" / "spec #14"
+export function citesSpec(text, spec) {
+  const t = String(text ?? "");
+  if (!t || !spec) return false;
+  const base = String(spec.file ?? "").replace(/^specs\//, "").replace(/\.md$/, "");
+  if (base && t.includes(base)) return true;
+  if (spec.num === null || spec.num === undefined || !/^\d+$/.test(String(spec.num))) return false;
+  return new RegExp(`\\bspecs?[\\s#-]*0*${Number(spec.num)}(?!\\d)`, "i").test(t);
+}
+
+// The first unimplemented spec the text cites, or null
+export const citedUnimplemented = (text, unimplemented) => (unimplemented ?? []).find((s) => citesSpec(text, s)) ?? null;
+
+// What a verdict rests on: a test verdict's cause, an implementation verdict's suspect and hint
+const groundsOf = (x, verdict) => verdict === "test" ? x?.cause : [x?.suspect, x?.toImplementer].filter((v) => typeof v === "string").join("\n");
+
+// Drop the test and implementation verdicts that rest on an unimplemented spec: they become `unsure`, with a question
+// for a human. Returns { sorted, ignored: [{ spec, ids }] } (ignored in spec order)
+export function guardUnimplemented(sorted, unimplemented) {
+  const out = { ...sorted, test: [], implementation: [], unsure: [...(sorted.unsure ?? [])] };
+  const per = new Map();
+  for (const verdict of ["test", "implementation"]) {
+    for (const x of sorted[verdict] ?? []) {
+      const s = unimplemented?.length ? citedUnimplemented(groundsOf(x, verdict), unimplemented) : null;
+      if (!s) { out[verdict].push(x); continue; }
+      per.set(s, [...(per.get(s) ?? []), x.id]);
+      out.unsure.push({
+        id: x.id, verdict: "unsure", ignored: verdict,
+        question: `the judge's \`${verdict}\` verdict rests on ${s.file}, which is merged but not implemented yet (issue #${s.issue} is open), so it was ignored. Check this test against the behaviour before that spec.`,
+      });
+    }
+  }
+  const ignored = (unimplemented ?? []).filter((s) => per.has(s)).map((spec) => ({ spec, ids: per.get(spec) }));
+  return { sorted: out, ignored };
+}
+
+// "regress triage: ignored verdict(s) based on unimplemented spec 014 (issue #45 open): A3, B2", one per spec
+export const ignoredLines = (ignored) => (ignored ?? []).map(({ spec, ids }) =>
+  `regress triage: ignored verdict(s) based on unimplemented spec ${spec.num ?? spec.file} (issue #${spec.issue} open): ${ids.join(", ")}`);
+
+const specList = (unimplemented) => unimplemented.map((s) => `- \`${s.file}\` (issue #${s.issue} is open)`).join("\n");
+
+// The judge's block (appended to the regress note): which specs aren't in effect yet. "" when there are none
+export function unimplementedNote(unimplemented) {
+  if (!unimplemented?.length) return "";
+  return [
+    "## Specs that are not in effect yet",
+    "",
+    specList(unimplemented),
+    "",
+    "These specs are merged but NOT implemented yet. Judge the app against the behaviour before them. Never give a `test` verdict or a cause based on them, never update tests to their behaviour, and never file an implementation issue because the app lacks their behaviour.",
+    "Their tables of changes to earlier criteria don't apply yet either: an older test that still expects the behaviour before them is right. Their own tests are left out of this run.",
+  ].join("\n");
+}
+
+// The test writer's block in the regress triage: the same specs, which it must not update tests to. "" when none
+export function unimplementedWriterNote(unimplemented) {
+  if (!unimplemented?.length) return "";
+  return [
+    "**These specs are merged but NOT implemented yet**:",
+    "",
+    specList(unimplemented),
+    "",
+    "Never update a test (in the fixes above or in a sweep) to their behaviour, including the changes they make to earlier criteria. The app doesn't have it yet.",
+  ].join("\n");
+}
+
+// Tests a regress triage fix already changed to an unimplemented spec's behaviour (before this guard existed, or when
+// a cause slipped past it): found in the holdout repo's merged triage fix PRs, whose body lists the findings
+// ("- **ID**: what the judge told the writer"), optionally the causes ("Causes: …"), and the tests swept for them
+// ("It also updated other tests outdated by the same cause: A1, A2."). A finding that cites an unimplemented spec makes
+// its ID that spec's issue's; the swept IDs too when any finding or cause of the PR cites it.
+// prs: [{ title, body }], newest first. Returns Map<id, issue> (the newest PR wins)
+export function triageFixOwners(prs, unimplemented) {
+  const out = new Map();
+  if (!unimplemented?.length) return out;
+  for (const pr of prs ?? []) {
+    if (!/fix tests flagged by the judge \(regress /.test(String(pr?.title ?? ""))) continue;
+    const lines = String(pr?.body ?? "").split("\n");
+    const findings = lines.map((l) => l.match(/^- \*\*([A-Z]+\d+)\*\*:\s*(.*)$/)).filter(Boolean).map((m) => ({ id: m[1], text: m[2] }));
+    const causes = lines.filter((l) => /^Causes?:/.test(l)).join("\n");
+    const swept = lines.map((l) => l.match(/other tests outdated by the same cause:\s*(.*)$/)).filter(Boolean)
+      .flatMap((m) => m[1].match(/\b[A-Z]+\d+\b/g) ?? []);
+    const set = (id, issue) => { if (!out.has(id)) out.set(id, issue); };
+    const cited = new Set();
+    for (const f of findings) {
+      const s = citedUnimplemented(f.text, unimplemented);
+      if (s) { set(f.id, s.issue); cited.add(s); }
+    }
+    const c = citedUnimplemented(causes, unimplemented);
+    if (c) cited.add(c);
+    // Swept tests were updated for the PR's causes: if they cite one unimplemented spec, they're its issue's
+    if (cited.size === 1) for (const id of swept) set(id, [...cited][0].issue);
+  }
+  return out;
+}
+
 // The IDs per spec for the issues of regressions: [{ spec, ids, items }] in spec order (null last)
 export function groupBySpec(items, specOf) {
   const groups = new Map();
@@ -307,8 +416,9 @@ export function triageNames(runId, n) {
 //   rerun(ids)                           → [{ id, status }] of running those IDs once more
 //   openIssue({ title, body, spec, ids }) → the app issue's number, or null
 //   proposeSpec({ items, verdict, batch, n }) → the spec PR's url, or null
+// unimplemented: the specs merged but not implemented yet (unimplementedSpecs); verdicts resting on them become unsure
 // Returns { sorted, rows, testResults, issues, specPrs, unresolved }
-export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, openIssue, proposeSpec, issueContext = {}, log = () => {} }) {
+export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, openIssue, proposeSpec, issueContext = {}, unimplemented = [], log = () => {} }) {
   const batches = triageBatches(ids, specOf);
   const perBatch = [];
   const fixed = [];
@@ -319,7 +429,9 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
     log(`regress triage: asking the judge about ${batch.ids.join(", ")} (${n}/${batches.length}${batch.specs.length ? `; ${batch.specs.join(", ")}` : ""})`);
     let verdict = null;
     try { verdict = judge(batch, n); } catch (e) { log(`regress triage: the judge call failed: ${String(e?.message ?? e).split("\n")[0]}`); }
-    const sorted = sortVerdicts(verdict, batch.ids);
+    // Verdicts that rest on a spec that isn't implemented yet are dropped before anything acts on them
+    const { sorted, ignored } = guardUnimplemented(sortVerdicts(verdict, batch.ids), unimplemented);
+    for (const line of ignoredLines(ignored)) log(line);
     perBatch.push(sorted);
     const names = (xs) => xs.map((x) => x.id ?? x).join(", ") || "-";
     log(`regress triage: test ${names(sorted.test)} / implementation ${names(sorted.implementation)} / spec ${names(sorted.spec)} / unsure ${names(sorted.unsure)}${sorted.missing.length ? ` / no verdict ${names(sorted.missing)}` : ""}`);
