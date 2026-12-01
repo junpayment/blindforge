@@ -12,7 +12,8 @@
 //   it closes. A dependency inside the queue makes the issue wait for it.
 // - One failure doesn't stop the others. A summary is printed at the end.
 // - When it drains, a full regression run that "affected" mode put off runs (regress-scope.mjs);
-//   --regress-at-end runs one even when none is due.
+//   --regress-at-end runs one even when none is due. Only when no other build, queue, resume or regress of the app
+//   is at work (endRegressAction): a due run is skipped and left to the last one to finish; --regress-at-end waits.
 // - Ctrl+C / SIGTERM: stop launching. Running builds keep going (they are detached and finish, merge or open their
 //   draft PR as usual); the queue waits for them and records their results. A second Ctrl+C leaves at once
 //   (the builds still keep running; `blindforge status` shows them).
@@ -22,12 +23,18 @@
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_MEMORY_PER_BUILD_GB, dockerMemTotal, memoryPerBuildGB } from "./slots.mjs";
-import { regressMode, runFullRegressIfDue } from "./regress-scope.mjs";
+import {
+  BUILD_PREFIX, DEFAULT_MEMORY_PER_BUILD_GB, describeHolders, dockerMemTotal, HEAVY_PREFIX, listSlots, memoryPerBuildGB, pidAlive,
+  SLOT_COMMANDS,
+} from "./slots.mjs";
+import { fullRegressDue, regressMode, runFullRegressIfDue } from "./regress-scope.mjs";
 
 const GH_TIMEOUT_MS = 60_000;
 const POLL_DEPS_MS = 3 * 60_000; // how often an open dependency outside the queue is checked again
 const TICK_MS = 5_000;
+const BUSY_POLL_MS = 60_000; // --regress-at-end: how often to look again while other builds of the app are at work
+const BUSY_REMIND_MS = 10 * 60_000; // ... and how often to say so when nothing changed
+const SETTLE_MS = 1_000; // between marking this queue as finishing and looking at the others (see othersAtWork)
 
 // ---- Pure helpers (tested in test/queue.test.mjs) ----
 
@@ -132,6 +139,47 @@ export function plan(items, deps, depStates, slots, { cappedByMemory = false } =
   return { launch, waitingFor, fail };
 }
 
+// Other blindforge processes of this app that are still at work, so the full regression at the end of a queue
+// should not start now. From the run and queue files in state/ and the slot files in state/slots/:
+//   - a run (build, run, resume, holdout, regress) of the app whose file has no result and whose pid is alive
+//     (this also covers a build still waiting for a build slot)
+//   - a queue of the app that has not finished and whose pid is alive. Queues that drain together decide by pid:
+//     another queue at its end (endRegress "checking" or "waiting") counts only when its pid is lower than ours, so
+//     exactly one of them runs the regression; one that skipped it ("skipped") no longer counts
+//   - a held build or heavy slot of the app
+// states: parsed state/*.json files. slotHolders: the records of state/slots/*. Returns [{ pid, command, target }]
+export function othersAtWork({ app, selfPid, states = [], slotHolders = [], alive = pidAlive }) {
+  const out = new Map();
+  const add = (pid, command, target) => { if (!out.has(pid)) out.set(pid, { pid, command, target: target ?? "?" }); };
+  for (const s of states) {
+    if (!s || s.app !== app || s.pid === selfPid || !Number.isInteger(s.pid)) continue;
+    if (s.command === "queue") {
+      if (s.finishedAt || !alive(s.pid)) continue;
+      if (s.endRegress === "skipped") continue;
+      if ((s.endRegress === "checking" || s.endRegress === "waiting") && s.pid > selfPid) continue;
+      add(s.pid, "queue", `pid ${s.pid}`);
+    } else if (SLOT_COMMANDS.has(s.command)) {
+      if (s.result || !alive(s.pid)) continue;
+      add(s.pid, s.command, s.target);
+    }
+  }
+  for (const h of slotHolders) {
+    if (!h || h.app !== app || h.pid === selfPid || !alive(h.pid)) continue;
+    add(h.pid, h.command, h.target);
+  }
+  return [...out.values()];
+}
+
+// What the end of a queue does about the full regression run.
+//   due: "affected" mode has merges not covered by a full run yet. force: --regress-at-end. others: othersAtWork(...)
+// Returns "none" (nothing due, not asked), "run", "skip" (due but others are at work: the last one to finish runs it,
+// the count of merges stays in state/<app>.regress-count.json) or "wait" (asked for with --regress-at-end: look again later)
+export function endRegressAction({ due, force, others = [] }) {
+  if (!due && !force) return "none";
+  if (others.length === 0) return "run";
+  return force ? "wait" : "skip";
+}
+
 // What a finished build came to, from its exit code and its state file (state/<app>-build-<issue>-*.json)
 export function classify(code, childState) {
   const msgs = (childState?.events ?? []).map((e) => e.msg);
@@ -189,10 +237,23 @@ function findChildState(stateDir, app, issue, pid) {
   return null;
 }
 
+// The parsed state/*.json files and the slot records, for othersAtWork
+function readActivity(stateDir) {
+  const read = (f) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return null; } };
+  let names = [];
+  try { names = readdirSync(stateDir).filter((f) => f.endsWith(".json")); } catch { /* no state yet */ }
+  const states = names.map((f) => read(join(stateDir, f))).filter(Boolean);
+  const slotsDir = join(stateDir, "slots");
+  const slotHolders = [BUILD_PREFIX, HEAVY_PREFIX].flatMap((prefix) => listSlots(slotsDir, { prefix }).map((x) => x.holder));
+  return { states, slotHolders };
+}
+
 // Once the queue drains: with regressAfterMerge "affected", the full regression run that was put off
 // (runFullRegressIfDue decides whether merges since the last full run need one). --regress-at-end runs it
-// even when nothing is due. The run is a `blindforge regress <app>` child process. Returns its exit code or null
-async function regressAtEnd(root, app, { force, log }) {
+// even when nothing is due. The run is a `blindforge regress <app>` child process. Returns its exit code or null.
+// While other builds of the app are at work (othersAtWork) a due run is skipped, and --regress-at-end waits for them
+// (endRegressAction). mark(stage) records the stage in the queue file, for the other queues
+async function regressAtEnd(root, app, { force, log, mark, isStopping, sleep }) {
   const runRegress = (appName) => new Promise((done) => {
     log(`running blindforge regress ${appName}`);
     const child = spawn(process.execPath, [join(root, "bin", "blindforge.mjs"), "regress", appName], { cwd: root, stdio: "inherit" });
@@ -206,9 +267,43 @@ async function regressAtEnd(root, app, { force, log }) {
     });
   });
   const stateDir = join(root, "state");
-  const code = regressMode(app) === "affected" ? await runFullRegressIfDue(app, runRegress, { stateDir, log }) : null;
-  if (code === null && force) return runRegress(app.name);
-  return code;
+  const affected = regressMode(app) === "affected";
+  const isDue = () => affected && fullRegressDue(app, { stateDir });
+  if (!isDue() && !force) return null;
+  mark("checking");
+  await sleep(SETTLE_MS); // let a queue draining at the same moment mark itself too, so the pid order decides
+  let lastNote = null;
+  let lastSaid = "";
+  for (;;) {
+    const due = isDue();
+    const { states, slotHolders } = readActivity(stateDir);
+    const others = othersAtWork({ app: app.name, selfPid: process.pid, states, slotHolders });
+    const action = endRegressAction({ due, force, others });
+    const busy = others.map((o) => (o.command === "queue" ? `queue (pid ${o.pid})` : describeHolders([o]))).join(", ");
+    if (action === "none") return null;
+    if (action === "skip") {
+      mark("skipped");
+      log(`regress: full run skipped: other builds of ${app.name} are still at work (${busy}). The last one to finish runs it, or run blindforge regress ${app.name}`);
+      return null;
+    }
+    if (action === "run") {
+      mark("running");
+      const code = due ? await runFullRegressIfDue(app, runRegress, { stateDir, log }) : null;
+      return code === null && force ? runRegress(app.name) : code;
+    }
+    // "wait" (--regress-at-end)
+    if (isStopping()) {
+      log("regress: stopped while waiting for the other builds; not running it");
+      return null;
+    }
+    if (lastNote === null || busy !== lastSaid || Date.now() - lastNote >= BUSY_REMIND_MS) {
+      if (lastNote === null) mark("waiting");
+      log(`regress: waiting for other builds of ${app.name} to finish before the full run (${busy}); checking every ${BUSY_POLL_MS / 1000}s`);
+      lastNote = Date.now();
+      lastSaid = busy;
+    }
+    await sleep(BUSY_POLL_MS);
+  }
 }
 
 export async function queueMain(root, argv, { loadApp }) {
@@ -411,7 +506,15 @@ export async function queueMain(root, argv, { loadApp }) {
   log(`queue finished: ${q.items.filter((it) => it.result === "merged").length} merged, ${q.items.filter((it) => it.result === "exception").length} waiting for a human, ${failed.length} failed${left.length ? `, ${left.length} not started` : ""}`);
 
   let regressCode = 0;
-  if (!stopping) regressCode = (await regressAtEnd(root, app, { force: opts.regressAtEnd, log })) ?? 0;
+  if (!stopping) {
+    regressCode = (await regressAtEnd(root, app, {
+      force: opts.regressAtEnd,
+      log,
+      mark: (stage) => { q.endRegress = stage; save(); },
+      isStopping: () => stopping,
+      sleep: (ms) => new Promise((r) => { wake = r; setTimeout(r, ms); }),
+    })) ?? 0;
+  }
 
   q.result = stopping ? "interrupted" : failed.length || left.length || regressCode ? "failed" : "ok";
   q.finishedAt = new Date().toISOString();
