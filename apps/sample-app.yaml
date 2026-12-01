@@ -80,3 +80,13 @@ timeouts:
 stallMinutes: 10
 # On macOS, keep the Mac awake while a build runs (caffeinate)
 caffeinate: true
+
+# Service Level Objectives that `blindforge stats` checks (section 9, or `--slo [--check]`). Each SLI is optional:
+# at least `target` of the events must take `within` or less. See "SLOs" in the README
+# slo:
+#   window: 7d
+#   phases:
+#     agent: { within: 30m, target: 0.9 }
+#     gates: { within: 12m, target: 0.9 }
+#   leadTime: { within: 3h, target: 0.75 }
+#   infraFree: { target: 0.95 }

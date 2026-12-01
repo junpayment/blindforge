@@ -60,6 +60,13 @@ export function humanStopOf(m) {
   return null;
 }
 
+// The line a regression run starts with: "regress: affected: … against …" or "regress: every hidden test against …"
+export function regressScopeOf(m) {
+  if (/^regress: affected: .* against /.test(m)) return "affected";
+  if (/^regress: every hidden test against /.test(m)) return "full";
+  return null;
+}
+
 // Why an attempt failed, from "attempt N: failed — <why>"
 export function failureCause(why) {
   if (/when repeated \(intermittent\)/.test(why)) return "flaky";
@@ -85,6 +92,9 @@ const waitMs = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
 //   extensions: attempts granted beyond maxAttempts because the run was still improving
 //   slotWaitMs / heavyWaitMs: time waited for a build slot / heavy slots, in total (from the run file; 0 if it never waited)
 //   humanStops: [{ at, kind }], incidents: [{ at, kind: infra|stall|flaky }], mergedAt, stopped: infra|stall|other|null
+//   regress:  [{ scope: affected|full, start, end, waitMs }]: regression runs, standalone (`blindforge regress`) or after a
+//             merge (in the build's run file). From the `regress: … against` line to the end of the run; waitMs is the
+//             heavy-slot wait inside it (end null while it's still going)
 export function parseRun(raw) {
   const events = Array.isArray(raw?.events) ? raw.events : [];
   const target = String(raw?.target ?? "");
@@ -94,7 +104,7 @@ export function parseRun(raw) {
     issue: ISSUE_COMMANDS.has(raw?.command) && /^\d+$/.test(target) ? target : null,
     startedAt: ms(raw?.startedAt) ?? ms(events[0]?.at),
     finishedAt, done: raw?.stage === "done" || finishedAt !== null, result: raw?.result ?? null,
-    attempts: [], phases: [], judges: [], humanStops: [], incidents: [], mergedAt: null, stopped: null, extensions: 0,
+    attempts: [], phases: [], judges: [], humanStops: [], incidents: [], mergedAt: null, stopped: null, extensions: 0, regress: [],
     slotWaitMs: waitMs(raw?.slotWaitMs), heavyWaitMs: waitMs(raw?.heavyWaitMs),
     commit: typeof raw?.blindforgeCommit === "string" && raw.blindforgeCommit ? raw.blindforgeCommit : null,
   };
@@ -140,6 +150,14 @@ export function parseRun(raw) {
       run.incidents.push({ at, kind });
       if (attempt?.outcome === "open") attempt.incidents.push(kind);
     }
+    const rs = regressScopeOf(m);
+    if (rs) {
+      const prev = run.regress.at(-1);
+      if (prev && prev.end === null) prev.end = at;
+      run.regress.push({ scope: rs, start: at, end: null, waitMs: 0 });
+    } else if ((x = m.match(/^got heavy slot \S+ for regress after waiting (\d+)m/)) && run.regress.at(-1)?.end === null) {
+      run.regress.at(-1).waitMs += +x[1] * 60_000;
+    }
     const stop = humanStopOf(m);
     if (stop) run.humanStops.push({ at, kind: stop });
     if (/^Stopped on an infrastructure failure/.test(m)) infraStop = true;
@@ -153,6 +171,8 @@ export function parseRun(raw) {
   }
   // The last phase of a finished run ends when the run ended
   if (phase && run.done) phase.end = finishedAt ?? ms(raw?.updatedAt) ?? phase.start;
+  const lastRegress = run.regress.at(-1);
+  if (lastRegress && lastRegress.end === null && run.done) lastRegress.end = finishedAt ?? ms(raw?.updatedAt) ?? lastRegress.start;
   return run;
 }
 
@@ -360,6 +380,141 @@ export function renderStats(s) {
     const x = s.slotWait?.[k] ?? { runs: 0, totalMs: 0, medianMs: null };
     row(name, `${dur(x.totalMs)} / ${dur(x.medianMs)} / ${x.runs}`);
   }
+  if (s.slo) rows.push(`\n${renderSlo(s.slo, { title: "9. SLO" })}`);
+  return rows.join("\n");
+}
+
+// ---- SLOs (the `slo` key of apps/<app>.yaml) ----
+// Each SLO is a share of events that must be good: { within: "30m", target: 0.9 } = at least 90% take 30 minutes or less.
+// infraFree has only a target. Every SLI is optional; window (default 7d) is how far back they look
+
+// 45s / 30m / 3h / 2d / 1h30m → ms
+export function parseDuration(v) {
+  const str = String(v ?? "").trim();
+  const parts = [...str.matchAll(/(\d+(?:\.\d+)?)([dhms])/g)];
+  if (!parts.length || parts.map((p) => p[0]).join("") !== str) return null;
+  const unit = { d: DAY, h: 3600_000, m: 60_000, s: 1000 };
+  return sum(parts.map(([, n, u]) => Number(n) * unit[u]));
+}
+
+// SLI keys in display order, with their label. phase.<name> for each phase
+export const SLI_LABELS = {
+  slotWait: "スロット待ち", humanWait: "人待ち", leadTime: "リードタイム",
+  regressAffected: "regress（affected）", regressFull: "regress（full）", infraFree: "インフラで止まらない run",
+};
+const DURATION_SLIS = ["slotWait", "humanWait", "leadTime", "regressAffected", "regressFull"];
+
+// apps/<app>.yaml's slo → { window, windowMs, slis: [{ key, label, within, withinMs, target }] }. Throws on a bad config
+export function parseSlo(cfg, where = "slo") {
+  if (cfg === null || cfg === undefined) return null;
+  if (typeof cfg !== "object" || Array.isArray(cfg)) throw new Error(`${where}: must be a map`);
+  const known = ["window", "phases", ...DURATION_SLIS, "infraFree"];
+  for (const k of Object.keys(cfg)) if (!known.includes(k)) throw new Error(`${where}.${k}: unknown SLO (known: ${known.join(", ")})`);
+  const window = cfg.window === undefined ? "7d" : String(cfg.window);
+  const windowMs = parseDuration(window);
+  if (!windowMs) throw new Error(`${where}.window: not a duration (e.g. 7d, 24h): ${cfg.window}`);
+  const one = (key, label, v, withWithin) => {
+    if (typeof v !== "object" || v === null || Array.isArray(v)) throw new Error(`${where}.${key}: must be { ${withWithin ? "within, " : ""}target }`);
+    for (const k of Object.keys(v)) if (!["within", "target"].includes(k)) throw new Error(`${where}.${key}.${k}: unknown key`);
+    const target = v.target;
+    if (typeof target !== "number" || !(target > 0 && target <= 1)) throw new Error(`${where}.${key}.target: a fraction in (0, 1], e.g. 0.9: ${target}`);
+    if (!withWithin) {
+      if (v.within !== undefined) throw new Error(`${where}.${key}: takes only target`);
+      return { key, label, within: null, withinMs: null, target };
+    }
+    const withinMs = parseDuration(v.within);
+    if (!withinMs) throw new Error(`${where}.${key}.within: not a duration (e.g. 30m, 3h): ${v.within}`);
+    return { key, label, within: String(v.within), withinMs, target };
+  };
+  const slis = [];
+  if (cfg.phases !== undefined) {
+    if (typeof cfg.phases !== "object" || cfg.phases === null || Array.isArray(cfg.phases)) throw new Error(`${where}.phases: must be a map of phase → { within, target }`);
+    for (const p of Object.keys(cfg.phases)) if (!PHASES.includes(p)) throw new Error(`${where}.phases.${p}: unknown phase (known: ${PHASES.join(", ")})`);
+    for (const p of PHASES) if (cfg.phases[p] !== undefined) slis.push(one(`phases.${p}`, p, cfg.phases[p], true));
+  }
+  for (const k of DURATION_SLIS) if (cfg[k] !== undefined) slis.push(one(k, SLI_LABELS[k], cfg[k], true));
+  if (cfg.infraFree !== undefined) slis.push(one("infraFree", SLI_LABELS.infraFree, cfg.infraFree, false));
+  return { window, windowMs, slis };
+}
+
+// The events each SLI is measured on, in [since, until] (the same rules as computeStats):
+//   phases.<p>:  finished phases of issue runs that started in the window (ms)
+//   slotWait:    finished runs of the app (regress too) that started in the window: build + heavy slot wait (ms)
+//   humanWait:   stops for a person in the window: { ms, open } (open: still waiting, measured to now)
+//   leadTime:    issues merged in the window: first run → merge (ms)
+//   regressAffected / regressFull: finished regression runs in runs that started in the window, minus their heavy-slot wait (ms)
+//   infraFree:   finished issue runs that started in the window: true unless stopped by infra or a stall
+export function sloEvents(rawRuns, { app, since, until = null, now = Date.now(), issueInfo = new Map() } = {}) {
+  const allRuns = rawRuns.filter((r) => r?.app === app).map(parseRun);
+  const end = until ?? now;
+  const inWindow = (t) => t !== null && t >= since && t <= end;
+  const appRuns = allRuns.filter((r) => inWindow(r.startedAt));
+  const issueRuns = appRuns.filter((r) => r.issue);
+  const issues = [...groupByIssue(allRuns)].map(([n, list]) => issueSummary(n, list, { closedAt: ms(issueInfo.get(n)?.closedAt), now }));
+  const phases = Object.fromEntries(PHASES.map((p) => [p, []]));
+  for (const ph of issueRuns.flatMap((r) => r.phases)) if (ph.end !== null && phases[ph.phase]) phases[ph.phase].push(ph.end - ph.start);
+  const regress = appRuns.flatMap((r) => r.regress).filter((x) => x.end !== null);
+  const regressMs = (scope) => regress.filter((x) => x.scope === scope).map((x) => Math.max(0, x.end - x.start - x.waitMs));
+  return {
+    phases,
+    slotWait: appRuns.filter((r) => r.done).map((r) => r.slotWaitMs + r.heavyWaitMs),
+    humanWait: issues.flatMap((i) => i.waits).filter((w) => inWindow(w.start)).map((w) => ({ ms: w.ms, open: w.open })),
+    leadTime: issues.filter((i) => inWindow(i.mergedAt)).map((i) => i.leadMs),
+    regressAffected: regressMs("affected"),
+    regressFull: regressMs("full"),
+    infraFree: issueRuns.filter((r) => r.done).map((r) => r.stopped !== "infra" && r.stopped !== "stall"),
+  };
+}
+
+// Good / bad events of one SLI. A wait still going counts as bad once it is past `within`; until then it isn't counted
+function goodBad(sli, ev) {
+  if (sli.key === "infraFree") return { good: ev.infraFree.filter(Boolean).length, bad: ev.infraFree.filter((x) => !x).length };
+  if (sli.key === "humanWait") {
+    const done = ev.humanWait.filter((w) => !w.open || w.ms > sli.withinMs);
+    return { good: done.filter((w) => !w.open && w.ms <= sli.withinMs).length, bad: done.filter((w) => w.open || w.ms > sli.withinMs).length };
+  }
+  const xs = sli.key.startsWith("phases.") ? ev.phases[sli.key.slice("phases.".length)] : ev[sli.key];
+  return { good: xs.filter((d) => d <= sli.withinMs).length, bad: xs.filter((d) => d > sli.withinMs).length };
+}
+
+// One SLI → { key, label, target, within, n, good, bad, actual, ok, allowedBad, budgetLeft, budgetLeftShare }
+//   allowedBad = floor((1 − target) × n), the error budget; budgetLeft = allowedBad − bad (negative: overspent).
+//   ok: actual ≥ target (null with no events)
+export function evaluateSli(sli, ev) {
+  const { good, bad } = goodBad(sli, ev);
+  const n = good + bad;
+  const allowedBad = Math.floor((1 - sli.target) * n + 1e-9);
+  const actual = share(good, n);
+  return {
+    key: sli.key, label: sli.label, target: sli.target, within: sli.within, n, good, bad, actual,
+    ok: n ? actual + 1e-9 >= sli.target : null,
+    allowedBad: n ? allowedBad : null, budgetLeft: n ? allowedBad - bad : null, budgetLeftShare: n && allowedBad ? (allowedBad - bad) / allowedBad : null,
+  };
+}
+
+// Every SLO of the app over [since, until]. label: how the window was chosen ("7d" from the config, null for --since / --until)
+export function computeSlo(rawRuns, slo, { app, since, until, now = Date.now(), issueInfo = new Map(), label = null } = {}) {
+  const ev = sloEvents(rawRuns, { app, since, until, now, issueInfo });
+  const slis = slo.slis.map((s) => evaluateSli(s, ev));
+  return {
+    app, window: { since: new Date(since).toISOString(), until: new Date(until ?? now).toISOString(), label },
+    slis, violated: slis.filter((s) => s.ok === false).map((s) => s.key),
+  };
+}
+
+// The SLO rows: target, actual (good/n), ✅/❌, error budget left
+export function renderSlo(r, { title = "SLO" } = {}) {
+  const range = `${localTime(r.window.since)} 〜 ${localTime(r.window.until)}`;
+  const rows = [`${title}（${r.window.label ? `直近 ${r.window.label}: ` : ""}${range}）`];
+  if (!r.slis.length) return [...rows, "  （SLO なし）"].join("\n");
+  rows.push(`  ${pad("", 24)} ${pad("目標", 12)} ${pad("実績", 14)}    エラーバジェットの残り`);
+  for (const s of r.slis) {
+    const target = `${pct(s.target)}${s.within ? ` ≤ ${s.within}` : ""}`;
+    const actual = s.n ? `${pct(s.actual)} (${s.good}/${s.n})` : "-";
+    const mark = s.ok === null ? "- " : s.ok ? "✅" : "❌";
+    const budget = s.n ? `${s.budgetLeft}/${s.allowedBad}${s.budgetLeftShare === null ? "" : ` (${pct(s.budgetLeftShare)})`}` : "-";
+    rows.push(`  ${pad(s.label, 24)} ${pad(target, 12)} ${pad(actual, 14)} ${mark} ${budget}`);
+  }
   return rows.join("\n");
 }
 
@@ -390,24 +545,32 @@ export function parseTime(v, now, flag) {
 }
 
 export function parseArgs(args, now = Date.now()) {
-  const opts = { app: null, since: now - 7 * DAY, until: null, compare: null, json: false, gh: false, stateDir: null };
+  // windowGiven: --since or --until was given (the SLOs then use the same window instead of their own)
+  const opts = { app: null, since: now - 7 * DAY, until: null, compare: null, json: false, gh: false, stateDir: null, slo: false, check: false, windowGiven: false };
   const valued = ["--since", "--until", "--compare", "--state-dir"];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") opts.json = true;
     else if (a === "--gh") opts.gh = true;
+    else if (a === "--slo") opts.slo = true;
+    else if (a === "--check") opts.check = true;
     else if (valued.includes(a)) {
       const v = args[++i];
       if (v === undefined) throw new Error(`${a} needs a value`);
       if (a === "--state-dir") opts.stateDir = v;
       else if (a === "--compare") opts.compare = v;
-      else opts[a.slice(2)] = parseTime(v, now, a);
+      else {
+        opts[a.slice(2)] = parseTime(v, now, a);
+        opts.windowGiven = true;
+      }
     } else if (a.startsWith("--")) throw new Error(`unknown option: ${a}`);
     else if (!opts.app) opts.app = a;
     else throw new Error(`unexpected argument: ${a}`);
   }
-  if (!opts.app) throw new Error("usage: blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--json] [--gh] [--state-dir <dir>]");
+  if (!opts.app) throw new Error("usage: blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--json] [--gh] [--state-dir <dir>]");
   if (opts.until !== null && opts.until < opts.since) throw new Error("--until is before --since");
+  if (opts.check && !opts.slo) throw new Error("--check works only with --slo");
+  if (opts.slo && opts.compare !== null) throw new Error("--slo doesn't work with --compare");
   return opts;
 }
 
@@ -533,12 +696,34 @@ export function renderCompare(c) {
 const issueNumbers = (raw, app) =>
   [...new Set(raw.filter((r) => r.app === app && ISSUE_COMMANDS.has(r.command) && /^\d+$/.test(String(r.target))).map((r) => String(r.target)))];
 
-// CLI: blindforge stats <app> [--since <time>] [--until <time>] [--compare <time|commit>] [--json] [--gh] [--state-dir <dir>]
+// CLI: blindforge stats <app> [--since <time>] [--until <time>] [--compare <time|commit>] [--slo [--check]] [--json] [--gh] [--state-dir <dir>]
 //   git: runs git in the blindforge checkout (for --compare <commit>); injectable for tests
+//   The SLOs (the app config's slo) are measured over their own window (slo.window back from now) unless --since or
+//   --until is given. --slo prints only them; --slo --check returns 1 when one is violated
 export function statsMain(root, args, { loadApp, now = Date.now(), out = console.log, git = gitIn(root) } = {}) {
   const opts = parseArgs(args, now);
   const raw = readRuns(opts.stateDir ?? join(root, "state"));
-  const issueInfo = opts.gh ? ghIssueInfo(loadApp(opts.app).repo, issueNumbers(raw, opts.app)) : new Map();
+  // Without an app config (stats of a state dir only) there are no SLOs; --gh needs the config's repo
+  let cfg = null;
+  if (loadApp) {
+    try {
+      cfg = loadApp(opts.app);
+    } catch (e) {
+      if (opts.gh || opts.slo) throw e;
+    }
+  }
+  const slo = parseSlo(cfg?.slo, `apps/${opts.app}.yaml slo`);
+  if (opts.slo && !slo) throw new Error(`no slo in apps/${opts.app}.yaml (see "SLOs" in the README)`);
+  const issueInfo = opts.gh ? ghIssueInfo(cfg.repo, issueNumbers(raw, opts.app)) : new Map();
+  const sloResult = slo && opts.compare === null
+    ? computeSlo(raw, slo, opts.windowGiven
+      ? { app: opts.app, since: opts.since, until: opts.until ?? now, now, issueInfo }
+      : { app: opts.app, since: now - slo.windowMs, until: now, now, issueInfo, label: slo.window })
+    : null;
+  if (opts.slo) {
+    out(opts.json ? JSON.stringify(sloResult, null, 2) : renderSlo(sloResult, { title: `blindforge stats ${opts.app} --slo\nSLO` }));
+    return opts.check && sloResult.violated.length ? 1 : 0;
+  }
   const base = { app: opts.app, since: opts.since, until: opts.until, now, issueInfo };
   if (opts.compare !== null) {
     const c = computeCompare(raw, compareSplit(opts.compare, { git }), base);
@@ -546,6 +731,7 @@ export function statsMain(root, args, { loadApp, now = Date.now(), out = console
     return 0;
   }
   const stats = computeStats(raw, base);
+  if (sloResult) stats.slo = sloResult;
   out(opts.json ? JSON.stringify(stats, null, 2) : renderStats(stats));
   return 0;
 }

@@ -2459,7 +2459,7 @@ async function takeBuildSlot(command, app, target) {
 
 const usage = `usage:
   blindforge status [--once]
-  blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--json] [--gh] [--state-dir <dir>]
+  blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--json] [--gh] [--state-dir <dir>]
                                           speed and quality numbers from state/ (default: last 7 days); --compare: before / after
   blindforge spec <app> <issue>
   blindforge holdout <app> <issue>
