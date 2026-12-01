@@ -34,7 +34,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { diffFiles, mergeResults, planUnimplementedCheck, unimplementedCheckArgs } from "./unimplemented-check.mjs";
-import { checkNote } from "./agent-check.mjs";
+import { checkNote, countAgentE2e } from "./agent-check.mjs";
 import { decideExtension, extraAttemptsSetting } from "./extend-attempts.mjs";
 import { allowJudgeCall, decideJudge, escalatedIds, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
 import {
@@ -362,7 +362,7 @@ function compose(ctx, args, { capture = false, stdio, timeoutMin, watch, keepUp 
 }
 
 // The AI's output is streamed as stream-json into agent.jsonl, one line at a time (blindforge status reads progress from it).
-// When done, the final result is written to agent.log
+// When done, the final result is written to agent.log. Returns the transcript's lines
 function runAgent(ctx, prompt, attempt, service = "agent") {
   setStatus({ stage: service === "agent" ? "AI working" : service, attempt, reportDir: ctx.reportDir });
   log(`attempt ${attempt}: ${service} is working…`);
@@ -403,6 +403,15 @@ function runAgent(ctx, prompt, attempt, service = "agent") {
   );
   if (result) setStatus({ turns: (current?.turns ?? 0) + (result.num_turns ?? 0) });
   if (res.status !== 0) log(`${service} exited abnormally (exit ${res.status}). Log: ${ctx.reportDir}/agent.log`);
+  return lines;
+}
+
+// The implementing AI's own e2e commands in one attempt (bin/agent-check.mjs), added up in the run file as
+// agentE2e: { attempts, runs, ms } for blindforge stats
+function recordAgentE2e(lines, app) {
+  const { runs, ms } = countAgentE2e(lines, app);
+  const prev = current?.agentE2e ?? { attempts: 0, runs: 0, ms: 0 };
+  setStatus({ agentE2e: { attempts: prev.attempts + 1, runs: prev.runs + runs, ms: prev.ms + ms } });
 }
 
 // Paths the AI may not change. Changes there are discarded instead of committed.
@@ -1537,7 +1546,7 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
         log(`attempt ${attempt}: scoring the existing implementation`);
       }
     } else {
-      runAgent(ctx, prompt, attempt);
+      recordAgentE2e(runAgent(ctx, prompt, attempt), ctx.app);
       commitWorkspace(ctx, attempt);
     }
 
