@@ -5,7 +5,9 @@
 // table of changes to earlier criteria), a few are real regressions, a few are test-procedure bugs. Sorting them by
 // hand is exactly the judge's job, so `regress` now does it (regressTriage, default on):
 //
-//   test            the test writer fixes the tests (the same path as a build's judge fix), then those IDs run once more
+//   test            the test writer fixes the tests (the same path as a build's judge fix), then those IDs run once more.
+//                   The judge names the cause (the spec change that made them outdated), and the writer sweeps the whole
+//                   suite for other tests outdated by the same cause; those run once more too (testCauses, sweepNote)
 //   implementation  one app issue per spec ("spec: specs/<file>.md" on top, the IDs, the judge's behaviour-level hints,
 //                   the change it suspects). Not built automatically
 //   spec            a spec PR with the judge's corrected spec, left for a human to merge
@@ -97,6 +99,55 @@ export function sortVerdicts(verdict, ids) {
   return out;
 }
 
+// ---- The sweep for tests outdated by the same cause ----
+// A failing regression run (stopped early, or one batch of the triage) shows only some of the tests a spec change made
+// outdated. The judge names the cause of each `test` verdict (optional "cause": the spec and the change), and the
+// writer looks for every other test that depends on the old behaviour, so the next run doesn't find them one batch at
+// a time.
+
+// The distinct causes of these `test` items, in order (whitespace collapsed, at most 300 characters each)
+export function testCauses(items) {
+  const out = [];
+  for (const x of items ?? []) {
+    if (typeof x?.cause !== "string") continue;
+    const c = x.cause.replace(/\s+/g, " ").trim().slice(0, 300);
+    if (c && !out.includes(c)) out.push(c);
+  }
+  return out;
+}
+
+// The {{sweepNote}} block of holdout-fix.md for these causes ("" when there are none: fix exactly the findings)
+export function sweepNote(causes, updatedTestsFile) {
+  if (!causes?.length) return "";
+  return [
+    "## Sweep for other tests outdated by the same cause",
+    "",
+    "The judge traced these findings to spec changes. The failing tests above may be only some of the tests each change made outdated (others may not have run yet):",
+    "",
+    ...causes.map((c) => `- ${c}`),
+    "",
+    "After fixing the tests above, for each cause:",
+    "",
+    "1. Name the user-visible elements, texts, role/names, counts, URLs or default states the change affects (removed, renamed, moved, hidden by default, recounted, reordered)",
+    "2. Search the whole holdout suite (every file in `/work/tests/`, including `tests/helpers/`, e.g. with `grep -rn` for the role names, texts and regions involved) for other tests that depend on the old behaviour",
+    "3. Fix those tests the same way, keeping what they check and their names. Where many tests depend on it through a shared helper, fix the helper once. Don't change a test the cause doesn't make wrong, and skip tests you were told not to modify",
+    `4. Write the IDs of every other test you updated this way, directly or through a helper, to \`/work/${updatedTestsFile}\`, one per line (create the file even if there are none, and leave it empty then). Don't list the IDs of the findings above. blindforge runs those tests again too`,
+  ].join("\n");
+}
+
+// The IDs to re-run after the test fixes: the fixed ones, then the swept ones not among them. Returns { ids, extra }
+export function withSwept(fixed, swept) {
+  const ids = [...new Set(fixed)];
+  const extra = [...new Set(swept ?? [])].filter((id) => !ids.includes(id));
+  return { ids: [...ids, ...extra], extra };
+}
+
+// fixTests' result: true / false (the fix merged or not), or { ok, swept: [id] }
+export function fixOutcome(res) {
+  if (res && typeof res === "object") return { ok: res.ok === true, swept: res.ok === true && Array.isArray(res.swept) ? res.swept : [] };
+  return { ok: res === true, swept: [] };
+}
+
 // The spec file the judge's /out/spec.md corrects in regress mode (top-level "specFile"), if it names one that exists
 export function proposedSpecFile(verdict, existing) {
   const f = String(verdict?.specFile ?? "").trim().replace(/^\/impl\//, "");
@@ -121,7 +172,7 @@ export function regressNote({ sha, base, commits = [], since = null }) {
     "",
     `This is not a build. There is no implementation in flight: \`/impl/\` is the base branch \`${base}\` at \`${sha}\`, and these tests fail there in a regression run of every hidden test. Ignore "the spec for this issue" above: each failing ID belongs to its own spec under \`/impl/specs/\`. Read every spec that touches it, especially later specs with a table of changes to earlier criteria.`,
     "",
-    "- `test`: the test doesn't check what the specs say **now**. Most often an older test that a later spec made outdated, or a test-procedure bug. In `toWriter`, quote the current spec text and name the spec that changed the criterion.",
+    "- `test`: the test doesn't check what the specs say **now**. Most often an older test that a later spec made outdated, or a test-procedure bug. In `toWriter`, quote the current spec text and name the spec that changed the criterion. Give the `cause` (the same sentence for every ID outdated by the same change): the run may have stopped before other tests outdated by it ran, and the test writer looks for them too.",
     "- `implementation` means a **regression on the base branch**: the specs are clear and the app no longer does what they say. The `toImplementer` hint is the same behaviour-level hint as always, and becomes an issue for a later build. Also add `\"suspect\"` to that ID: which recent change most likely caused it, as a spec file and/or a commit or PR from the list below (or \"unknown\").",
     "- `spec`: as usual. Write the corrected spec to `/out/spec.md` only for **one** spec file per call, and name that file at the top level of verdict.json: `\"specFile\": \"specs/<file>.md\"`.",
     "- `/out/history.md` says which run this is. There are no earlier attempts.",
@@ -181,7 +232,7 @@ export function triageTable(rows, { skip } = {}) {
   if (skip) return ["", "### Triage", "", `Not triaged: ${skip}.`].join("\n");
   if (rows.length === 0) return "";
   const count = (v) => rows.filter((r) => r.verdict === v).length;
-  const summary = [...VERDICTS, "none"].filter((v) => count(v)).map((v) => `${v === "none" ? "no verdict" : v} ${count(v)}`).join(", ");
+  const summary = [...VERDICTS, "swept", "none"].filter((v) => count(v)).map((v) => `${v === "none" ? "no verdict" : v} ${count(v)}`).join(", ");
   return [
     "",
     "### Triage",
@@ -196,7 +247,8 @@ export function triageTable(rows, { skip } = {}) {
 
 // The table's rows from what happened. sorted: the merged sortVerdicts of every batch.
 // testResults: Map<id, "passes" | "fails" | "not-fixed">; issues: Map<id, number>; specPrs: Map<id, url>
-export function triageRows({ sorted, specOf, testResults = new Map(), issues = new Map(), specPrs = new Map() }) {
+// swept: IDs the writer updated for the same causes (their result is in testResults too)
+export function triageRows({ sorted, specOf, testResults = new Map(), issues = new Map(), specPrs = new Map(), swept = [] }) {
   const rows = [];
   const spec = (id) => specOf.get(id) ?? null;
   for (const x of sorted.test) {
@@ -214,6 +266,12 @@ export function triageRows({ sorted, specOf, testResults = new Map(), issues = n
   }
   for (const x of sorted.unsure) rows.push({ id: x.id, spec: spec(x.id), verdict: "unsure", outcome: `needs a human: ${x.question ?? "(no question)"}` });
   for (const id of sorted.missing) rows.push({ id, spec: spec(id), verdict: "none", outcome: "the judge said nothing about it (needs a human)" });
+  // Tests the writer swept for the same causes that didn't fail in this run (or didn't run)
+  for (const id of swept) {
+    if (rows.some((r) => r.id === id)) continue;
+    const r = testResults.get(id);
+    rows.push({ id, spec: spec(id), verdict: "swept", outcome: r === "passes" ? "updated for the same cause; passes now" : "updated for the same cause; still fails (needs a human)" });
+  }
   const order = new Map(rows.map((r, i) => [r.id, i]));
   return rows.sort((a, b) => (a.spec === null) - (b.spec === null) || String(a.spec).localeCompare(String(b.spec), "en", { numeric: true }) || order.get(a.id) - order.get(b.id));
 }
@@ -237,7 +295,8 @@ export function triageNames(runId, n) {
 // The whole triage, with every effect passed in (so the routing can be tested with a stub judge). Synchronous, like the
 // rest of blindforge's phases.
 //   judge(batch, n)                      → the parsed verdict.json of that call, or null (no readable verdict)
-//   fixTests(items, { batch, n })        → true when the test writer's fix was merged into the holdout
+//   fixTests(items, { batch, n, causes }) → true when the test writer's fix was merged into the holdout, or
+//                                          { ok, swept: [id] } with the other tests it updated for the same causes
 //   rerun(ids)                           → [{ id, status }] of running those IDs once more
 //   openIssue({ title, body, spec, ids }) → the app issue's number, or null
 //   proposeSpec({ items, verdict, batch, n }) → the spec PR's url, or null
@@ -246,6 +305,7 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
   const batches = triageBatches(ids, specOf);
   const perBatch = [];
   const fixed = [];
+  const swept = [];
   const specPrs = new Map();
   batches.forEach((batch, i) => {
     const n = i + 1;
@@ -257,9 +317,17 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
     const names = (xs) => xs.map((x) => x.id ?? x).join(", ") || "-";
     log(`regress triage: test ${names(sorted.test)} / implementation ${names(sorted.implementation)} / spec ${names(sorted.spec)} / unsure ${names(sorted.unsure)}${sorted.missing.length ? ` / no verdict ${names(sorted.missing)}` : ""}`);
     if (sorted.test.length) {
-      let ok = false;
-      try { ok = fixTests(sorted.test, { batch, n }); } catch (e) { log(`regress triage: the test fix failed: ${String(e?.message ?? e).split("\n")[0]}`); }
+      const causes = testCauses(sorted.test);
+      let res = false;
+      try { res = fixTests(sorted.test, { batch, n, causes }); } catch (e) { log(`regress triage: the test fix failed: ${String(e?.message ?? e).split("\n")[0]}`); }
+      const { ok, swept: more } = fixOutcome(res);
       if (ok) fixed.push(...sorted.test.map((x) => x.id));
+      const own = new Set(sorted.test.map((x) => x.id));
+      const extra = [...new Set(more)].filter((id) => !own.has(id) && !swept.includes(id));
+      if (extra.length) {
+        swept.push(...extra);
+        log(`regress triage: swept ${extra.length} more test(s) for the same causes: ${extra.join(", ")}${causes.length ? ` (${causes.join("; ")})` : ""}`);
+      }
     }
     if (sorted.spec.length) {
       let url = null;
@@ -269,17 +337,21 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
   });
   const sorted = mergeSorted(perBatch);
 
-  // The fixed tests run once more against the same base branch
+  // The fixed tests, and the ones swept for the same causes, run once more against the same base branch. A swept ID
+  // the judge gave another verdict (it failed in this run for its own reason) runs too, but its result doesn't count
   const testResults = new Map(sorted.test.map((x) => [x.id, "not-fixed"]));
-  if (fixed.length) {
+  const otherVerdict = new Set([...sorted.implementation, ...sorted.spec, ...sorted.unsure].map((x) => x.id));
+  const { ids: rerunIds, extra } = withSwept(fixed, swept);
+  const counted = rerunIds.filter((id) => !otherVerdict.has(id) || fixed.includes(id));
+  if (rerunIds.length) {
     let summary = [];
-    try { summary = rerun(fixed) ?? []; } catch (e) { log(`regress triage: could not re-run the fixed tests: ${String(e?.message ?? e).split("\n")[0]}`); }
-    for (const id of fixed) {
+    try { summary = rerun(rerunIds) ?? []; } catch (e) { log(`regress triage: could not re-run the fixed tests: ${String(e?.message ?? e).split("\n")[0]}`); }
+    for (const id of counted) {
       const results = summary.filter((x) => x.id === id);
       testResults.set(id, results.length && results.every((x) => x.status === "passed") ? "passes" : "fails");
     }
-    const passing = fixed.filter((id) => testResults.get(id) === "passes");
-    log(`regress triage: after the test fix, ${passing.length} of ${fixed.length} pass${passing.length < fixed.length ? `; still failing: ${fixed.filter((id) => !passing.includes(id)).join(", ")}` : ""}`);
+    const passing = counted.filter((id) => testResults.get(id) === "passes");
+    log(`regress triage: after the test fix, ${passing.length} of ${counted.length} pass${extra.length ? ` (${extra.length} swept)` : ""}${passing.length < counted.length ? `; still failing: ${counted.filter((id) => !passing.includes(id)).join(", ")}` : ""}`);
   }
 
   // One issue per spec for the regressions
@@ -293,6 +365,6 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
   }
   if (issues.size) log(`regress triage: regressions filed as ${[...new Set(issues.values())].map((n) => `#${n}`).join(", ")}`);
 
-  const rows = triageRows({ sorted, specOf, testResults, issues, specPrs });
-  return { sorted, rows, testResults, issues, specPrs, unresolved: unresolvedIds(failing, testResults) };
+  const rows = triageRows({ sorted, specOf, testResults, issues, specPrs, swept: extra.filter((id) => !otherVerdict.has(id)) });
+  return { sorted, rows, testResults, issues, specPrs, swept: extra, unresolved: unresolvedIds(failing, testResults) };
 }

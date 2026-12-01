@@ -54,7 +54,7 @@ import {
   referencedNote, regressWorkersArg, scopeLabel, scoreReferenced,
 } from "./regress-scope.mjs";
 import {
-  decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, triageNames, triageSettings, triageTable,
+  decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, sweepNote, testCauses, triageNames, triageSettings, triageTable,
 } from "./regress-triage.mjs";
 import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
 import { failFastSettings, joinArgs, maxFailuresArg, ratioEnv, regressOutcome, stopLine, stopNote } from "./regress-stop.mjs";
@@ -1100,11 +1100,12 @@ function triageRegress(ctx, failing, { sha, tests, regressIssue, workers }) {
       regressNote: note,
     }).verdict,
     // Each batch's fix starts from the holdout's base branch, which has the earlier batches' fixes merged
-    fixTests: (items, { batch, n }) => {
+    // The writer also sweeps the suite for tests outdated by the same causes; those come back as { swept } and run again
+    fixTests: (items, { batch, n, causes }) => {
       const names = triageNames(runId, n);
       fetchHoldout();
       return fixTestsFromJudge(ctx, items, join(ctx.reportRoot, names.dir), n, {
-        branch: names.branch, from: `origin/${base}`, mustHave: items.map((x) => x.id),
+        branch: names.branch, from: `origin/${base}`, mustHave: items.map((x) => x.id), causes,
         about: batch.specs.join(", ") || "the specs", label: `regress ${sha}`, ref: `regress ${app.repo}@${sha}`,
       });
     },
@@ -1790,7 +1791,7 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
 
   // Test findings are spec-grounded on their own, so apply them even when the run stops for a spec problem
   if (specs.length > 0) {
-    if (tests.length > 0) fixTestsFromJudge(ctx, tests, dir, n);
+    if (tests.length > 0) fixTestsFromJudge(ctx, tests, dir, n, { causes: testCauses(tests) });
     return { stop: true, code: proposeSpecChange(ctx, specs, dir) };
   }
   if (unsure.length > 0) {
@@ -1809,7 +1810,8 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
     log(`judge: waiting for a human: ${url}`);
     return { stop: true, code: 1 };
   }
-  const rescore = tests.length > 0 && fixTestsFromJudge(ctx, tests, dir, n);
+  const fix = tests.length > 0 ? fixTestsFromJudge(ctx, tests, dir, n, { causes: testCauses(tests) }) : { ok: false, swept: [] };
+  const rescore = fix.ok;
   // The hints go to the implementer on every later attempt while their IDs fail, and across `resume`
   if (impls.length > 0 && ctx.hintLedger) {
     const recorded = recordHints(ctx.hintLedger, impls, { attempt: ctx.attempt, run: basename(ctx.reportRoot) });
@@ -1820,7 +1822,7 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
       log(`judge: dropped ${recorded.dropped.length} sentence${recorded.dropped.length === 1 ? "" : "s"} that looked like test details from the hints for ${which}`);
     }
   }
-  return { rescore, implementation: impls.map((x) => x.id), tests: rescore ? tests.map((x) => x.id) : [] };
+  return { rescore, implementation: impls.map((x) => x.id), tests: rescore ? [...new Set([...tests.map((x) => x.id), ...fix.swept])] : [] };
 }
 
 // Test findings go to the test writer, who still can't see the implementation. It fixes the tests against the spec
@@ -1845,33 +1847,44 @@ function copyFailureAttachments(reportDir, dir, ids) {
 }
 
 // The regress triage passes its own branch (from: the holdout's base branch, so each batch's PR has only its own fix),
-// the IDs that must still have a test, and how to name the change
+// the IDs that must still have a test, and how to name the change.
+// causes: the judge's causes of these test verdicts (testCauses). With any, the writer also sweeps the suite for other
+// tests outdated by the same causes and lists them (UPDATED_TESTS_FILE; tests of other open issues are dropped).
+// Returns { ok: the fix merged, swept: [the other IDs it updated] }; in a build those are recorded as the issue's
+// (noteOwners), so the re-score runs them too
 function fixTestsFromJudge(ctx, items, dir, n = 1, {
   branch = judgeCallNames(ctx.issue, n).branch, from, mustHave = ctx.target?.ids ?? [], about = ctx.target?.file,
-  label = `issue #${ctx.issue}`, ref = `${ctx.app.repo}#${ctx.issue}`,
+  label = `issue #${ctx.issue}`, ref = `${ctx.app.repo}#${ctx.issue}`, causes = [],
 } = {}) {
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch, ...(from ? [from] : [])]);
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(dir, "writer"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   const findings = items.map((x) => `- **${x.id}**: ${x.toWriter}`).join("\n");
-  runAgent(wctx, render("holdout-fix.md", { findings, protectedNote: ownedNote(ctx) }), "judge", "holdout-writer");
+  rmSync(join(ctx.holdout, UPDATED_TESTS_FILE), { force: true });
+  runAgent(wctx, render("holdout-fix.md", {
+    findings, protectedNote: ownedNote(ctx), sweepNote: sweepNote(causes, UPDATED_TESTS_FILE),
+  }), "judge", "holdout-writer");
+  const swept = causes.length ? takeUpdatedTests(ctx, { ownIds: [...new Set([...items.map((x) => x.id), ...mustHave])] }) : [];
+  rmSync(join(ctx.holdout, UPDATED_TESTS_FILE), { force: true });
   if (!commitHoldout(ctx.holdout, `holdout: fix tests flagged by the judge (${label})`)) {
     log("judge: the test writer changed nothing");
-    return false;
+    return { ok: false, swept: [] };
   }
   const listed = listHoldoutIds(ctx);
   const missing = mustHave.filter((id) => !listed.has(id));
   if (missing.length > 0) {
     log(`judge: after the test fix, these IDs have no test: ${missing.join(", ")}. Dropping the fix`);
     sh("git", ["-C", ctx.holdout, "reset", "-q", "--hard", "HEAD~1"]);
-    return false;
+    return { ok: false, swept: [] };
   }
   lintWriterChange(ctx, wctx, "judge");
-  return mergeHoldoutBranch(ctx, wctx, `holdout: fix tests flagged by the judge (${ref})`, [
+  const merged = mergeHoldoutBranch(ctx, wctx, `holdout: fix tests flagged by the judge (${ref})`, [
     `🤖 The judge found that these tests didn't check what ${about} says. The test writer fixed them against the spec (it never saw the implementation).`,
     "",
     findings,
-  ].join("\n")) !== null;
+    ...(swept.length ? ["", `It also updated other tests outdated by the same cause: ${swept.join(", ")}.`] : []),
+  ].join("\n"), { extraIds: swept }) !== null;
+  return { ok: merged, swept: merged ? swept : [] };
 }
 
 // A test fix broke tests that used to pass. Show the writer their errors (its own tests, so it may see them) and let it repair them
