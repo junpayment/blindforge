@@ -1,7 +1,7 @@
 // node --test test/*.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { capacity, classify, findCycle, parseArgs, parseDependencies, plan } from "../bin/queue.mjs";
+import { capacity, classify, endRegressAction, findCycle, othersAtWork, parseArgs, parseDependencies, plan } from "../bin/queue.mjs";
 
 test("parseDependencies: lines starting with 依存 / Depends on / Blocked by", () => {
   const body = [
@@ -92,4 +92,56 @@ test("classify: exit code + the build's state file", () => {
   assert.equal(classify(1, st("judge: spec problem. Draft: u")), "draft");
   assert.equal(classify(1, st("Error: boom")), "failed");
   assert.equal(classify(1, null), "failed");
+});
+
+test("endRegressAction: run when idle, skip a due run while others work, --regress-at-end waits", () => {
+  const busy = [{ pid: 200, command: "build", target: "7" }];
+  assert.equal(endRegressAction({ due: false, force: false, others: busy }), "none");
+  assert.equal(endRegressAction({ due: false, force: false, others: [] }), "none");
+  assert.equal(endRegressAction({ due: true, force: false, others: [] }), "run");
+  assert.equal(endRegressAction({ due: true, force: false, others: busy }), "skip");
+  assert.equal(endRegressAction({ due: false, force: true, others: [] }), "run");
+  assert.equal(endRegressAction({ due: false, force: true, others: busy }), "wait");
+  assert.equal(endRegressAction({ due: true, force: true, others: busy }), "wait");
+});
+
+test("othersAtWork: live runs, queues and slot holders of the same app, not this queue", () => {
+  const live = new Set([100, 200, 201, 300, 400, 500]);
+  const alive = (pid) => live.has(pid);
+  const states = [
+    { command: "queue", app: "app", pid: 100, items: [] }, // this queue
+    { command: "build", app: "app", target: "7", pid: 200 }, // running build (maybe waiting for a slot)
+    { command: "resume", app: "app", target: "8", pid: 201, result: "ok" }, // finished
+    { command: "build", app: "app", target: "9", pid: 999 }, // died without a result
+    { command: "build", app: "other", target: "1", pid: 300 }, // another app
+    { command: "queue", app: "app", pid: 400, items: [] }, // another queue still building
+    { command: "queue", app: "app", pid: 401, items: [], finishedAt: "2026-01-01T00:00:00Z" },
+    { command: "spec", app: "app", target: "x", pid: 500 }, // starts no containers
+    null,
+  ];
+  const slotHolders = [
+    { app: "app", command: "regress", target: "main", pid: 500 },
+    { app: "app", command: "build", target: "7", pid: 200 }, // same pid as its run file: listed once
+    { app: "app", command: "holdout", target: "3", pid: 998 }, // dead holder
+    { app: "other", command: "build", target: "2", pid: 300 },
+  ];
+  const got = othersAtWork({ app: "app", selfPid: 100, states, slotHolders, alive });
+  assert.deepEqual(got.map((o) => [o.pid, o.command, o.target]), [
+    [200, "build", "7"], [400, "queue", "pid 400"], [500, "regress", "main"],
+  ]);
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 100, states: [states[0]], slotHolders: [], alive }), []);
+});
+
+test("othersAtWork: queues draining together leave the regression to the lowest pid", () => {
+  const alive = () => true;
+  const q = (pid, endRegress) => ({ command: "queue", app: "app", pid, items: [], endRegress });
+  // Both checking: the lower pid sees nobody and runs it; the higher one sees the lower and skips
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 10, states: [q(10, "checking"), q(20, "checking")], alive }), []);
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 20, states: [q(10, "checking"), q(20, "checking")], alive }).map((o) => o.pid), [10]);
+  // A higher-pid queue waiting with --regress-at-end doesn't hold back a lower one; a lower one does
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 10, states: [q(20, "waiting")], alive }), []);
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 20, states: [q(10, "waiting")], alive }).map((o) => o.pid), [10]);
+  // One that skipped no longer counts; one running the regression always does
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 20, states: [q(10, "skipped")], alive }), []);
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 10, states: [q(20, "running")], alive }).map((o) => o.pid), [20]);
 });
