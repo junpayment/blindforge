@@ -3,6 +3,8 @@
 // unit test, timed out), and word the feedback for the AI.
 // Pure functions; blindforge.mjs runs the gates again and records the flaky test.
 
+import { appTestsNote } from "./app-test-updates.mjs";
+
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 export const stripAnsi = (s) => String(s ?? "").replace(ANSI, "");
 
@@ -263,7 +265,7 @@ export function gatesFeedback(failures, max = 10, { confirmedReal } = {}) {
   const text = parts.join("\n\n") + (rest > 0 ? `\n- …and ${rest} more` : "");
   const real = confirmedReal?.size ? [...e2e, ...unit].filter((t) => t.title && confirmedReal.has(testKey(t))) : [];
   if (!real.length) return text;
-  return `${text}\n\nThese tests failed again on a re-run, so they are not flaky: your change broke them, even though you didn't touch their files (most likely through shared code they use, such as a component, a style or a helper). Fix the code so they pass again; don't change or skip the tests:\n${list(real.slice(0, max))}`;
+  return `${text}\n\nThese tests failed again on a re-run, so they are not flaky: your change made them fail, even though you didn't touch their files (most likely through shared code they use, such as a component, a style or a helper, or because the spec changed the behaviour they assert). Unless they are outdated (below), fix the code so they pass again:\n${list(real.slice(0, max))}\n\n${appTestsNote()}`;
 }
 
 // The feedback from the gates log: whatever failed tests can be read from it, even when the log as a whole can't be

@@ -35,6 +35,10 @@ import { parse as parseYaml } from "yaml";
 import { baseRunReview } from "./holdout-review.mjs";
 import { diffFiles, mergeResults, planUnimplementedCheck, unimplementedCheckArgs } from "./unimplemented-check.mjs";
 import { checkNote, countAgentE2e } from "./agent-check.mjs";
+import {
+  UPDATED_APP_TESTS_FILE, appTestsNote, appTestsPrSection, describeUpdatedAppTest, mergeUpdatedAppTests,
+  parseUpdatedAppTests, unjustifiedTestChanges, updatedAppTestsLog,
+} from "./app-test-updates.mjs";
 import { decideExtension, extraAttemptsSetting } from "./extend-attempts.mjs";
 import { allowJudgeCall, decideJudge, escalatedIds, judgeCallNames, judgeSettings } from "./judge-trigger.mjs";
 import {
@@ -441,6 +445,71 @@ function discardForbidden(ctx) {
   log(`Discarded the AI's changes under ${DISCARDED_PATHS.join(", ")}:\n${touched}`);
 }
 
+// The app tests the implementing AI updated to the spec in this attempt (UPDATED_APP_TESTS_FILE at the root of the
+// workspace, bin/app-test-updates.mjs): added to ctx.updatedAppTests for the PR body, logged, and removed so it is
+// never committed
+function readUpdatedAppTests(ctx) {
+  const file = join(ctx.workspace, UPDATED_APP_TESTS_FILE);
+  if (!existsSync(file)) return;
+  const { entries, invalid } = parseUpdatedAppTests(readFileSync(file, "utf8"));
+  rmSync(file, { force: true });
+  ctx.updatedAppTests = mergeUpdatedAppTests(ctx.updatedAppTests, entries);
+  saveUpdatedAppTests(ctx);
+  if (entries.length) log(updatedAppTestsLog(entries));
+  for (const e of entries) log(`  ${describeUpdatedAppTest(e)}`);
+  if (invalid.length) log(`warning: ${UPDATED_APP_TESTS_FILE} has line(s) not in the format \`<test file>:<title> — <spec file>: "<quote>"\`, ignored:\n${invalid.join("\n")}`);
+}
+
+// The list kept across `resume` of the issue: state/app-tests/<app>-issue-<n>.json. A new build of the issue starts without it
+const updatedAppTestsFile = (ctx) => join(STATE_DIR, "app-tests", `${ctx.app.name}-issue-${ctx.issue}.json`);
+
+function loadUpdatedAppTests(ctx, { carryOver }) {
+  if (typeof ctx.issue !== "number") return [];
+  if (!carryOver) {
+    rmSync(updatedAppTestsFile(ctx), { force: true });
+    return [];
+  }
+  try {
+    const list = JSON.parse(readFileSync(updatedAppTestsFile(ctx), "utf8"));
+    return Array.isArray(list) ? list.filter((e) => e?.file && e?.title && e?.spec && e?.quote) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveUpdatedAppTests(ctx) {
+  if (typeof ctx.issue !== "number") return;
+  try {
+    mkdirSync(dirname(updatedAppTestsFile(ctx)), { recursive: true });
+    writeFileSync(updatedAppTestsFile(ctx), `${JSON.stringify(ctx.updatedAppTests ?? [], null, 2)}\n`);
+  } catch (e) {
+    log(`could not save the app tests updated to the spec (${e.message.split("\n")[0]}). Carrying on`);
+  }
+}
+
+// Existing app test files the branch modified or deleted without a cited spec sentence (new test files are fine)
+function unjustifiedAppTests(ctx) {
+  try {
+    const changed = sh("git", ["-C", ctx.workspace, "diff", "--name-only", "--no-renames", "--diff-filter=MD", `origin/${ctx.app.baseBranch}...HEAD`])
+      .split("\n").filter(Boolean);
+    return unjustifiedTestChanges(changed, ctx.updatedAppTests ?? []);
+  } catch {
+    return [];
+  }
+}
+
+// Warn (never block) when the AI changed existing app tests without citing a spec for them
+function warnUnjustifiedTestChanges(ctx) {
+  const files = unjustifiedAppTests(ctx);
+  if (files.length) log(`warning: the agent changed existing app test file(s) without citing a spec in ${UPDATED_APP_TESTS_FILE}: ${files.join(", ")}`);
+}
+
+// The PR body's section on app tests updated to the spec (and ones changed without a cited spec), with a leading blank line
+function appTestsBody(ctx) {
+  const section = appTestsPrSection(ctx.updatedAppTests ?? [], unjustifiedAppTests(ctx));
+  return section ? `\n\n${section}` : "";
+}
+
 function commitWorkspace(ctx, attempt) {
   const git = (...a) => sh("git", ["-C", ctx.workspace, ...a]);
   discardForbidden(ctx);
@@ -761,7 +830,7 @@ async function run(appName, issue) {
   const gateNote = target.gateIds.length
     ? `Of the spec's acceptance criteria, ${target.gateIds.join(", ")} are checked by the gates (lint / typecheck / unit tests / e2e), not by the acceptance tests. Read that section of the spec and also implement the lint rules or tests that satisfy it.`
     : "";
-  const prompt = render("implement.md", { issue, title: issueJson.title, body: issueJson.body, specFile: target.file, gateNote, checkNote: checkNote(app, "implement") });
+  const prompt = render("implement.md", { issue, title: issueJson.title, body: issueJson.body, specFile: target.file, gateNote, checkNote: checkNote(app, "implement"), appTestsNote: appTestsNote() });
 
   try {
     return await implementLoop(ctx, prompt);
@@ -1684,6 +1753,8 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
   ctx.confirmedReal = loadConfirmedReal(ctx, { carryOver: scoreFirst });
   // The judge's hints, per ID: every fix prompt carries the latest one of each ID still failing (also after `resume`)
   ctx.hintLedger = loadHintLedger(ctx, { carryOver: scoreFirst });
+  // The app tests the AI updated to the spec, for the PR body (also after \`resume\`)
+  ctx.updatedAppTests = loadUpdatedAppTests(ctx, { carryOver: scoreFirst });
   for (attempt = 1; attempt <= limit; attempt++) {
     ctx.attempt = attempt;
     ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}`);
@@ -1700,7 +1771,9 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
       }
     } else {
       recordAgentE2e(runAgent(ctx, prompt, attempt), ctx.app);
+      readUpdatedAppTests(ctx);
       commitWorkspace(ctx, attempt);
+      warnUnjustifiedTestChanges(ctx);
     }
 
     result ??= score(ctx);
@@ -1775,7 +1848,9 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
         log(`attempt ${attempt}: not extending: ${ext.reason}`);
       }
     }
-    prompt = render("fix.md", { failures, hints, specFile: ctx.target.file, checkNote: checkNote(app, "fix") });
+    // The gates feedback already carries the note when app tests failed again on a re-run
+    const testsNote = String(failures).includes(appTestsNote()) ? "" : appTestsNote();
+    prompt = render("fix.md", { failures, hints, specFile: ctx.target.file, checkNote: checkNote(app, "fix"), appTestsNote: testsNote });
   }
   return finish(ctx, false, failures, { attempts: attempt - 1 });
 }
@@ -2184,7 +2259,7 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = 
     const url = openPr(ctx, {
       force: true,
       draft: true,
-      body: `🧯 Still failing after ${attempts} attempts. Needs a human.\n\n${failures}\n\nCloses #${ctx.issue}`,
+      body: `🧯 Still failing after ${attempts} attempts. Needs a human.\n\n${failures}${appTestsBody(ctx)}\n\nCloses #${ctx.issue}`,
     });
     log(`Finished without passing. Draft PR: ${url}`);
     return 1;
@@ -2195,7 +2270,7 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = 
     const url = openPr(ctx, {
       force: true,
       draft: false,
-      body: `🛑 Contains changes to exception paths, so no auto-merge. Needs human review and a manual merge.\n\n${hits.map((f) => `- \`${f}\``).join("\n")}\n\nCloses #${ctx.issue}`,
+      body: `🛑 Contains changes to exception paths, so no auto-merge. Needs human review and a manual merge.\n\n${hits.map((f) => `- \`${f}\``).join("\n")}${appTestsBody(ctx)}\n\nCloses #${ctx.issue}`,
     });
     releaseMergeLock(ctx);
     log(`Hit exception paths; waiting for approval: ${url}`);
@@ -2206,7 +2281,7 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = 
     const url = openPr(ctx, {
       force: true,
       draft: false,
-      body: `⚠️ The gates passed, but the holdout had 0 scenarios (no acceptance tests ran). No auto-merge. A human should check the behavior and merge (\`blindforge preview ${ctx.app.name} <this PR number>\`).\n\nCloses #${ctx.issue}`,
+      body: `⚠️ The gates passed, but the holdout had 0 scenarios (no acceptance tests ran). No auto-merge. A human should check the behavior and merge (\`blindforge preview ${ctx.app.name} <this PR number>\`).${appTestsBody(ctx)}\n\nCloses #${ctx.issue}`,
     });
     releaseMergeLock(ctx);
     log(`The holdout had 0 scenarios; waiting for a human to check: ${url}`);
@@ -2214,7 +2289,7 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = 
   }
 
   const url = openPr(ctx, {
-      force: true, draft: false, body: `✅ Passed the gates and the holdout.\n\nCloses #${ctx.issue}` });
+      force: true, draft: false, body: `✅ Passed the gates and the holdout.${appTestsBody(ctx)}\n\nCloses #${ctx.issue}` });
   mergePr(url);
   log(`Merged: ${url}`);
   // Counted under the merge lock, so builds side by side don't lose a merge

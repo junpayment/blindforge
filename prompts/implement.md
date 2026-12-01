@@ -18,4 +18,5 @@ issue #{{issue}}: {{title}}
 
 - You don't need to push or open a PR (you can't). You don't need to commit either. Leave your changes in place and finish
 - Don't change anything under `.github/` (the factory discards such changes; humans change workflows and the like)
+- Existing app tests that fail: {{appTestsNote}}
 - After this, acceptance tests you can't see (the holdout) run against your changes as committed, not against the uncommitted working tree
