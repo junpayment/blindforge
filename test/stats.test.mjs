@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
   computeStats, dur, errorCause, failureCause, ghIssueInfo, humanStopOf, isWaitLine, median, parseArgs, parseRun, percentile, phaseOf,
   readRuns, renderStats, statsMain, width, parseTime, isIsoTime, compareSplit, computeCompare, renderCompare, blindforgeCommit, localTime,
+  parseDuration, parseSlo, sloEvents, evaluateSli, computeSlo, renderSlo, regressScopeOf,
 } from "../bin/stats.mjs";
 
 // Synthetic runs of an imaginary app "sample-app" (IDs A1, A2 …), minutes from T0
@@ -270,7 +271,7 @@ test("renderStats prints every KPI; parseArgs; statsMain reads a state dir and p
   assert.equal(parseArgs(["sample-app"], now).since, now - 7 * DAY);
   assert.equal(parseArgs(["sample-app", "--since", "3d"], now).since, now - 3 * DAY);
   assert.deepEqual(parseArgs(["sample-app", "--since", "2026-03-01", "--json", "--gh", "--state-dir", "/x"], now),
-    { app: "sample-app", since: Date.parse("2026-03-01"), until: null, compare: null, json: true, gh: true, stateDir: "/x" });
+    { app: "sample-app", since: Date.parse("2026-03-01"), until: null, compare: null, json: true, gh: true, stateDir: "/x", slo: false, check: false, windowGiven: true });
   assert.throws(() => parseArgs([], now), /usage/);
   assert.throws(() => parseArgs(["a", "--since", "someday"], now), /not a date/);
   assert.throws(() => parseArgs(["a", "--bogus"], now), /unknown option/);
@@ -482,5 +483,163 @@ test("blindforgeCommit: the short HEAD of the checkout at root; null outside the
     assert.equal(parseRun(firstPass).commit, null);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---- SLOs ----
+
+test("parseDuration / parseSlo: durations, defaults, phase order and config errors", () => {
+  assert.equal(parseDuration("30m"), 30 * MIN);
+  assert.equal(parseDuration("1h30m"), 90 * MIN);
+  assert.equal(parseDuration("7d"), 7 * DAY);
+  assert.equal(parseDuration("45s"), 45_000);
+  for (const v of ["", "30", "m", "3x", "1h 30m", null]) assert.equal(parseDuration(v), null, String(v));
+
+  assert.equal(parseSlo(undefined), null);
+  const slo = parseSlo({
+    phases: { gates: { within: "12m", target: 0.9 }, agent: { within: "30m", target: 0.9 } },
+    leadTime: { within: "3h", target: 0.75 }, infraFree: { target: 0.95 },
+  });
+  assert.equal(slo.window, "7d");
+  assert.equal(slo.windowMs, 7 * DAY);
+  assert.deepEqual(slo.slis.map((s) => [s.key, s.withinMs, s.target]),
+    [["phases.agent", 30 * MIN, 0.9], ["phases.gates", 12 * MIN, 0.9], ["leadTime", 180 * MIN, 0.75], ["infraFree", null, 0.95]]);
+  assert.equal(parseSlo({ window: "30d" }).windowMs, 30 * DAY);
+
+  assert.throws(() => parseSlo({ bogus: {} }), /slo\.bogus: unknown SLO/);
+  assert.throws(() => parseSlo({ phases: { deploy: { within: "1m", target: 0.9 } } }), /phases\.deploy: unknown phase/);
+  assert.throws(() => parseSlo({ leadTime: { target: 0.9 } }), /leadTime\.within: not a duration/);
+  assert.throws(() => parseSlo({ leadTime: { within: "3h", target: 90 } }), /leadTime\.target: a fraction/);
+  assert.throws(() => parseSlo({ infraFree: { within: "3h", target: 0.9 } }), /infraFree: takes only target/);
+  assert.throws(() => parseSlo({ window: "a week" }), /window: not a duration/);
+  assert.throws(() => parseSlo([]), /must be a map/);
+});
+
+test("evaluateSli: actual share, ✅/❌ and the error budget (floor((1 − target) × n) bad events allowed)", () => {
+  const ev = { leadTime: [...Array(18).fill(MIN), 5 * MIN, 5 * MIN] };
+  const at = (target) => evaluateSli({ key: "leadTime", label: "x", within: "2m", withinMs: 2 * MIN, target }, ev);
+  // 20 events, 2 bad. 90%: 2 allowed (no float error from (1 − 0.9) × 20), none left
+  assert.deepEqual(at(0.9), { key: "leadTime", label: "x", target: 0.9, within: "2m", n: 20, good: 18, bad: 2, actual: 0.9, ok: true, allowedBad: 2, budgetLeft: 0, budgetLeftShare: 0 });
+  assert.equal(at(0.8).budgetLeft, 2);
+  assert.equal(at(0.8).budgetLeftShare, 0.5);
+  assert.deepEqual([at(0.95).ok, at(0.95).budgetLeft, at(0.95).budgetLeftShare], [false, -1, -1]);
+  assert.deepEqual([at(1).ok, at(1).allowedBad, at(1).budgetLeftShare], [false, 0, null]);
+  const none = evaluateSli({ key: "leadTime", label: "x", within: "2m", withinMs: 2 * MIN, target: 0.9 }, { leadTime: [] });
+  assert.deepEqual([none.n, none.actual, none.ok, none.budgetLeft], [0, null, null, null]);
+});
+
+test("sloEvents: what each SLI counts, from the same history as computeStats", () => {
+  const ev = sloEvents(ALL, { app: "sample-app", since: T0, now: NOW });
+  // Finished phases of issue runs (#4's open agent phase isn't counted)
+  assert.deepEqual(ev.phases.judge, [MIN]);
+  assert.equal(ev.phases.agent.length, 7);
+  assert.deepEqual(ev.leadTime, [21 * MIN, 100 * MIN]);
+  // #2's draft (closed after 60m); #5's approval is still waiting
+  assert.deepEqual(ev.humanWait, [{ ms: 60 * MIN, open: false }, { ms: NOW - Date.parse(iso(415)), open: true }]);
+  assert.deepEqual(ev.infraFree, [true, true, true, false, true]); // #4 is still running
+  assert.equal(ev.slotWait.length, 5);
+  assert.deepEqual([ev.regressAffected, ev.regressFull], [[], []]);
+});
+
+test("parseRun / sloEvents: regression runs, after a merge (affected / full) or by hand, minus their heavy-slot wait", () => {
+  assert.equal(regressScopeOf("regress: affected: specs/001-thing.md (A1, A2) against example/app@abc"), "affected");
+  assert.equal(regressScopeOf("regress: every hidden test against example/app@abc (--workers=4)"), "full");
+  assert.equal(regressScopeOf("regress: all 120 passed"), null);
+  assert.equal(regressScopeOf("regressAfterMerge: running the affected tests against the merged base branch"), null);
+
+  const afterMerge = runFile("build", 6, 500, [
+    [500, "attempt 1: agent is working…"],
+    [510, "attempt 1: passed"],
+    [511, "Merged: https://example.com/app/pull/7"],
+    [511, "regressAfterMerge: running the affected tests against the merged base branch"],
+    [512, "regress: affected: specs/006-z.md (A1) against example/app@abc"],
+    [512, "waiting for a heavy slot for regress (1 in use: #7 gates; at most 1 at once)"],
+    [515, "got heavy slot 1/1 for regress after waiting 3m"],
+    [515, "holdout: acceptance tests (affected)"],
+    [530, "regress: all 12 passed (affected tests only)"],
+  ], { end: 532 });
+  const byHand = runFile("regress", "main", 600, [
+    [600, "regress: every hidden test against example/app@abc"],
+    [650, "regress: 1 failing: A9"],
+  ], { end: 680 });
+  const going = runFile("regress", "main", 700, [[700, "regress: every hidden test against example/app@abc"]]);
+  assert.deepEqual(parseRun(afterMerge).regress, [{ scope: "affected", start: Date.parse(iso(512)), end: Date.parse(iso(532)), waitMs: 3 * MIN }]);
+  const ev = sloEvents([afterMerge, byHand, going], { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual(ev.regressAffected, [17 * MIN]);
+  assert.deepEqual(ev.regressFull, [80 * MIN]); // the one still going isn't counted
+  assert.deepEqual(ev.infraFree, [true]); // regress isn't an issue run
+});
+
+test("computeSlo / renderSlo: a wait still going counts once it is past within; rows with target, actual, budget", () => {
+  const slo = parseSlo({
+    window: "2d",
+    phases: { agent: { within: "12m", target: 0.5 }, judge: { within: "5m", target: 0.9 } },
+    humanWait: { within: "2h", target: 0.5 },
+    leadTime: { within: "30m", target: 0.9 },
+    regressFull: { within: "1h", target: 0.9 },
+    infraFree: { target: 0.75 },
+  });
+  const r = computeSlo(ALL, slo, { app: "sample-app", since: T0, until: NOW, now: NOW, label: "2d" });
+  const by = Object.fromEntries(r.slis.map((s) => [s.key, s]));
+  assert.deepEqual([by["phases.judge"].n, by["phases.judge"].ok], [1, true]);
+  // The draft wait (60m) is good; the approval wait has gone on past 2h: bad
+  assert.deepEqual([by.humanWait.good, by.humanWait.bad, by.humanWait.ok], [1, 1, true]);
+  assert.deepEqual([by.leadTime.good, by.leadTime.bad, by.leadTime.ok, by.leadTime.budgetLeft], [1, 1, false, -1]);
+  assert.deepEqual([by.regressFull.n, by.regressFull.ok], [0, null]);
+  assert.deepEqual([by.infraFree.good, by.infraFree.n, by.infraFree.ok], [4, 5, true]);
+  assert.deepEqual(r.violated, ["leadTime"]);
+  // A wait not yet past within isn't counted either way
+  const fresh = computeSlo(ALL, parseSlo({ humanWait: { within: "3d", target: 0.5 } }), { app: "sample-app", since: T0, until: NOW, now: NOW });
+  assert.deepEqual([fresh.slis[0].good, fresh.slis[0].bad], [1, 0]);
+
+  const text = renderSlo(r);
+  assert.match(text, /^SLO（直近 2d: /);
+  assert.match(text, /^\s+リードタイム\s+90% ≤ 30m\s+50% \(1\/2\)\s+❌ -1\/0$/m);
+  assert.match(text, /^\s+judge\s+90% ≤ 5m\s+100% \(1\/1\)\s+✅ 0\/0$/m);
+  assert.match(text, /^\s+インフラで止まらない run\s+75%\s+80% \(4\/5\)\s+✅ 0\/1 \(0%\)$/m);
+  assert.match(text, /^\s+regress（full）\s+90% ≤ 1h\s+-\s+-\s+-$/m);
+  for (const line of text.split("\n")) assert.ok(width(line) <= 80, line);
+});
+
+test("statsMain: section 9 from the app config's slo; --slo prints only it, --slo --check exits 1 on a violation", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stats-test-"));
+  const app = (slo) => () => ({ repo: "example/app", slo });
+  const ok = { infraFree: { target: 0.5 } };
+  const bad = { leadTime: { within: "30m", target: 0.9 } };
+  try {
+    ALL.forEach((r, i) => writeFileSync(join(dir, `r${i}.json`), JSON.stringify(r)));
+    let printed = "";
+    const run = (args, loadApp) => statsMain("/nonexistent", [...args, "--state-dir", dir], { now: NOW, out: (s) => (printed = s), loadApp });
+
+    // No --since / --until: the SLO window is slo.window back from now (here all of the history)
+    assert.equal(run(["sample-app"], app({ window: "3d", ...bad })), 0);
+    assert.match(printed, /^9\. SLO（直近 3d: /m);
+    assert.match(printed, /^8\. スロット待ち/m);
+    // With --since, the explicit window wins: from 90 min on, #2 is the only merge, and 100m > 30m
+    run(["sample-app", "--since", iso(90), "--slo", "--json"], app(bad));
+    const j = JSON.parse(printed);
+    assert.equal(j.window.label, null);
+    assert.equal(j.window.since, iso(90));
+    assert.deepEqual([j.slis[0].n, j.violated], [1, ["leadTime"]]);
+
+    assert.equal(run(["sample-app", "--slo"], app(bad)), 0);
+    assert.match(printed, /^blindforge stats sample-app --slo\nSLO（直近 7d: /);
+    assert.doesNotMatch(printed, /^1\. /m);
+    assert.equal(run(["sample-app", "--slo", "--check"], app(bad)), 1);
+    assert.equal(run(["sample-app", "--slo", "--check"], app(ok)), 0);
+
+    // --json includes slo; no config, no slo; a bad config or --slo without one is an error
+    run(["sample-app", "--json"], app(ok));
+    assert.equal(JSON.parse(printed).slo.slis[0].key, "infraFree");
+    run(["sample-app", "--json"], () => { throw new Error("unknown app: sample-app"); });
+    assert.equal(JSON.parse(printed).slo, undefined);
+    run(["sample-app", "--json"], undefined);
+    assert.equal(JSON.parse(printed).slo, undefined);
+    assert.throws(() => run(["sample-app"], app({ leadTime: { within: "soon", target: 0.9 } })), /apps\/sample-app\.yaml slo\.leadTime\.within/);
+    assert.throws(() => run(["sample-app", "--slo"], app(undefined)), /no slo in apps\/sample-app\.yaml/);
+    assert.throws(() => run(["sample-app", "--check"], app(ok)), /--check works only with --slo/);
+    assert.throws(() => run(["sample-app", "--slo", "--compare", iso(150)], app(ok)), /--slo doesn't work with --compare/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

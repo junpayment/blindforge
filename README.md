@@ -108,6 +108,7 @@ blindforge deploy my-app          # creates a deploy-YYYYMMDD-N release
 blindforge status                 # live TUI (--once to print once)
 blindforge stats my-app           # speed and quality numbers over the last 7 days
 blindforge stats my-app --compare <commit>   # before / after a change to blindforge
+blindforge stats my-app --slo --check        # check the SLOs in apps/my-app.yaml (exit 1 when one is violated)
 blindforge preview my-app <PR>    # run a PR in a container at http://127.0.0.1:8787
 ```
 
@@ -348,7 +349,7 @@ blindforge status
 ## Measuring speed (`blindforge stats`)
 
 ```
-blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--json] [--gh] [--state-dir <dir>]
+blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--json] [--gh] [--state-dir <dir>]
 ```
 
 Computes speed and quality numbers from the run files blindforge already writes to `state/` (the same ones `status` reads), so you can compare before and after a change to the factory. `--since` defaults to 7 days ago and `--until` to now. Both take a date (`2026-03-01`, UTC midnight), a date-time (`2026-03-01T13:40` is local time, `2026-03-01T13:40Z` UTC) or `14d` (14 days ago), and filter runs by when they started. `--json` prints everything for scripts. It works offline; `--gh` also asks `gh issue view` when each issue was closed, which catches PRs merged by hand (exception paths). `--state-dir` reads another `state/` directory.
@@ -381,6 +382,47 @@ The window applies to merges (KPIs 1–3) and to the runs that started in it (4,
 8. **Slot waits**: time spent waiting for a build slot (`slotWaitMs`) and for heavy slots (`heavyWaitMs`), total, median and how many runs waited, over every run of the app (regress too). The wait lines end the phase before them and the next phase starts after the slot is held, so no wait is counted in 5.
 
 Runs without `finishedAt` (still running, or killed) count as unfinished: their open attempts aren't counted as wasted and their last phase isn't timed.
+
+### SLOs (`slo`)
+
+Set Service Level Objectives in the app config, and `blindforge stats` adds a section 9 that checks them against the same run history. Each SLO says what share of events must be good: `{ within: 30m, target: 0.9 }` means at least 90% take 30 minutes or less. Every SLI is optional.
+
+```yaml
+slo:
+  window: 7d                 # how far back from now (default 7d)
+  phases:                    # any of agent, gates, holdout, holdout-writer, judge
+    agent: { within: 30m, target: 0.9 }
+    gates: { within: 12m, target: 0.9 }
+  slotWait: { within: 10m, target: 0.9 }
+  humanWait: { within: 4h, target: 0.8 }
+  leadTime: { within: 3h, target: 0.75 }
+  regressAffected: { within: 20m, target: 0.9 }
+  regressFull: { within: 45m, target: 0.9 }
+  infraFree: { target: 0.95 }
+```
+
+Durations are `45s`, `30m`, `3h`, `2d` or combinations such as `1h30m`; `target` is a fraction in (0, 1]. What each SLI counts:
+
+| SLI | Events | Good when |
+|---|---|---|
+| `phases.<phase>` | Finished phases of issue runs (the same phases as KPI 5) | the phase took ≤ `within` |
+| `slotWait` | Finished runs of the app, regress included | build slot wait + heavy slot wait ≤ `within` |
+| `humanWait` | Stops for a person (as in KPI 6) | the next run or the merge came ≤ `within` after the stop. A wait still going counts as bad once it is past `within`, and isn't counted before that |
+| `leadTime` | Issues merged in the window | first run → merge (as in KPI 1, so `--gh` counts merges by hand) ≤ `within` |
+| `regressAffected` | Regression runs of the affected tests (`regress: affected: … against …`, after a merge with `regressAfterMerge: "affected"`) | from that line to the end of the run, minus the heavy slot wait, ≤ `within` |
+| `regressFull` | Regression runs of every test (`regress: every hidden test against …`: `blindforge regress`, a full run after a merge, the end of a queue) | the same, ≤ `within` |
+| `infraFree` | Finished issue runs | the run wasn't stopped by infrastructure or a stall (KPI 7). Takes only `target` |
+
+The window is `[now − window, now]`; with `--since` or `--until`, the window those give is used instead. As in the other numbers, runs and phases count when the run started in the window, stops when they happened in it, and merges when they merged in it; unfinished runs aren't counted.
+
+Each row shows the target, the actual share (good / events), ✅ or ❌, and the error budget left: the bad events allowed, `floor((1 − target) × events)`, minus the bad events, over the allowed ones (negative when overspent). With no events, the row shows `-` and passes.
+
+```sh
+blindforge stats my-app --slo            # only the SLO section (--json for scripts)
+blindforge stats my-app --slo --check    # exit 1 when an SLO is violated (cron, CI)
+```
+
+`--json` includes the SLOs under `slo`; `--slo --json` prints only them. Without `--check` the exit code doesn't change. `--slo` doesn't work with `--compare`.
 
 ## App config (`apps/<app>.yaml`)
 
@@ -427,6 +469,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `memoryPerBuildGB` | Docker memory one build needs, in GB (default 4). Sets how many builds run at once: `floor(docker MemTotal / memoryPerBuildGB)` |
 | `maxParallelBuilds` | How many builds may run at once on this machine, instead of the number from Docker's memory (`0` = no limit; see "Running builds side by side") |
 | `maxHeavyPhases` | How many CPU-heavy phases (gates, holdout runs, regress) may run at once on this machine, across all builds (default `maxParallelBuilds - 1`, at least 1, or 2 when `maxParallelBuilds` isn't set; `0` = no limit; see "Running builds side by side") |
+| `slo` | Service Level Objectives for `blindforge stats` (per phase, slot wait, human wait, lead time, regress, runs not stopped by infra), each `{ within, target }`, and `window` (default `7d`). See "SLOs" |
 | `caffeinate` | On macOS, keep the Mac awake while `build`, `run`, `holdout`, `resume` and `regress` run (default `true`) |
 
 ## Limitations
