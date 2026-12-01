@@ -61,7 +61,8 @@ import { skipUnmerged, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedN
 import { failFastSettings, joinArgs, maxFailuresArg, ratioEnv, regressOutcome, stopLine, stopNote } from "./regress-stop.mjs";
 import { summarize as summarizeProgress } from "./holdout-progress.mjs";
 import {
-  changedTestIds, excludedByOwners, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners, restoreTests, skipLines,
+  changedTestIds, excludedByOwners, knownRegressions, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners,
+  recordRegressionOwners, restoreTests, skipLines,
   splitExcluded, UPDATED_TESTS_FILE,
 } from "./test-owners.mjs";
 import { isSpecFile, mergeIds, nextSpecNumber, otherSpecPrs, specBranch, specTextIds, takenByOpenPrs } from "./open-spec-prs.mjs";
@@ -960,7 +961,7 @@ async function regress(appName, { affected, merged } = {}) {
   noteTriageFixOwners(ctx);
   // Tests an open issue's build changed (bin/test-owners.mjs) expect that issue's behavior: left out the same way
   const owned = ownedExclusions(ctx, { merged });
-  for (const line of skipLines(owned)) log(`regress: ${line}`);
+  for (const line of skipLines(owned, { regressions: regressionIssues(app) })) log(`regress: ${line}`);
   for (const [id, issue] of owned) if (!unmerged.has(id)) unmerged.set(id, issue);
   ctx.notFlaky = new Set(unmerged.keys());
   const workers = regressWorkersArg(app);
@@ -1127,14 +1128,19 @@ function triageRegress(ctx, failing, { sha, tests, regressIssue, workers, stop =
       mkdirSync(rctx.reportDir, { recursive: true });
       return runHoldout(rctx, { grep: idGrep(ids), label: "the tests the judge's fix changed", ...(workers ? { args: workers } : {}) }).summary;
     },
-    openIssue: ({ title, body }) => {
+    openIssue: ({ title, body, ids }) => {
       const open = JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--search", `"${title}" in:title`, "--json", "number,title"]))
         .find((i) => i.title === title);
+      let n;
       if (open) {
         sh("gh", ["issue", "comment", String(open.number), "-R", app.repo, "--body", body]);
-        return open.number;
+        n = open.number;
+      } else {
+        n = issueNumber(sh("gh", ["issue", "create", "-R", app.repo, "--title", title, "--body", body]));
       }
-      return issueNumber(sh("gh", ["issue", "create", "-R", app.repo, "--title", title, "--body", body]));
+      // Its IDs become the issue's in the ledger at once, so the next regression run skips them
+      if (n) noteRegressionOwners(app, [{ issue: n, ids }]);
+      return n;
     },
     proposeSpec: ({ items, verdict, n }) => proposeRegressSpecChange(ctx, items, verdict, {
       dir: join(ctx.reportRoot, triageNames(runId, n).dir), branch: triageNames(runId, n).specBranch, sha, specFiles, regressIssue,
@@ -1245,6 +1251,7 @@ const testOwnersOn = (app) => app?.testOwners !== false;
 // (then nothing is skipped, as before). Entries of issues that are no longer open are pruned on the way
 function ownedExclusions(ctx, { merged = null } = {}) {
   if (!testOwnersOn(ctx.app)) return new Map();
+  syncKnownRegressions(ctx.app);
   const owners = readOwners(ctx.app.name, { stateDir: STATE_DIR });
   if (!Object.keys(owners).length) return new Map();
   const open = openIssues(ctx.app);
@@ -1255,12 +1262,60 @@ function ownedExclusions(ctx, { merged = null } = {}) {
   return excludedByOwners(owners, { self: typeof ctx.issue === "number" ? ctx.issue : null, openIssues: open, merged });
 }
 
+// ---- Known regressions (bin/test-owners.mjs) ----
+// The open "regression on <base>: …" issues the triage filed, and their IDs (the body's `IDs:` line, plus any line
+// like it people or later triages add, in the body or a comment), recorded in the ledger as each issue's: regression
+// runs skip them instead of failing on the same known bugs every time, and `blindforge build <issue>` scores them.
+// One gh call per few minutes (like openIssues); when it fails, nothing new is recorded
+const knownRegressionsCache = new Map();
+function syncKnownRegressions(app) {
+  const hit = knownRegressionsCache.get(app.repo);
+  if (hit && Date.now() - hit.at < OPEN_ISSUES_TTL_MS) return hit.issues;
+  let found;
+  try {
+    found = knownRegressions(JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--limit", "200",
+      "--search", '"regression on" in:title', "--json", "number,title,body,comments"])), { mark: FACTORY_MARK });
+  } catch (e) {
+    log(`Could not list the open regression issues: ${e.message.split("\n")[0]}`);
+    knownRegressionsCache.set(app.repo, { at: Date.now(), issues: hit?.issues ?? new Set() });
+    return hit?.issues ?? new Set();
+  }
+  const issues = new Set(found.map((r) => r.issue));
+  knownRegressionsCache.set(app.repo, { at: Date.now(), issues });
+  noteRegressionOwners(app, found);
+  return issues;
+}
+
+// The open regression issues' numbers as last read (for the log lines)
+const regressionIssues = (app) => knownRegressionsCache.get(app.repo)?.issues ?? new Set();
+
+// Record regressions ([{ issue, ids }]) in the ledger, keeping IDs another open issue owns. Best effort
+function noteRegressionOwners(app, regressions) {
+  if (!testOwnersOn(app) || !regressions.length) return;
+  try {
+    const added = recordRegressionOwners(app.name, regressions, { stateDir: STATE_DIR, openIssues: openIssues(app) });
+    const per = new Map();
+    for (const [id, issue] of added) per.set(issue, [...(per.get(issue) ?? []), id]);
+    for (const [issue, ids] of per) log(`${ids.length} test(s) of known regression #${issue} recorded as #${issue}'s until it closes: ${ids.join(", ")}`);
+    // A just-filed issue counts as open and as a regression right away, without waiting for the caches to expire
+    const cache = knownRegressionsCache.get(app.repo);
+    for (const { issue } of regressions) {
+      if (cache) cache.issues.add(Number(issue));
+      const open = openIssuesCache.get(app.repo);
+      if (open && !open.numbers.includes(Number(issue))) open.numbers.push(Number(issue));
+    }
+  } catch (e) {
+    log(`Could not record the known regressions: ${e.message.split("\n")[0]}`);
+  }
+}
+
 // For the test writer's prompts
 const ownedNote = (ctx) => protectedNote(ownedExclusions(ctx));
 
 // IDs the ledger records as changed for this build's own issue: scored with the build (buildScope)
 function selfOwnedIds(ctx) {
   if (!testOwnersOn(ctx.app) || typeof ctx.issue !== "number") return [];
+  syncKnownRegressions(ctx.app);
   return ownedBy(readOwners(ctx.app.name, { stateDir: STATE_DIR }), ctx.issue);
 }
 
@@ -1349,7 +1404,7 @@ function scoreNow(ctx, { skipGates = false } = {}) {
   }
   // Tests another open issue changed (bin/test-owners.mjs) run, but don't count: they expect that issue's behavior
   const excluded = ownedExclusions(ctx);
-  for (const line of skipLines(excluded)) log(`holdout: ${line}`);
+  for (const line of skipLines(excluded, { regressions: regressionIssues(ctx.app) })) log(`holdout: ${line}`);
   const scope = buildScope(ctx);
   const run = runHoldout({ ...ctx, notFlaky: new Set(excluded.keys()) }, scope);
   const summary = splitExcluded(run.summary, excluded).counted;

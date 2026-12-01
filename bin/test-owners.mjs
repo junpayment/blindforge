@@ -148,12 +148,14 @@ export function excludedByOwners(owners, { self = null, openIssues = [], merged 
   return out;
 }
 
-// One log line per issue: "skipping 2 test(s) changed for unmerged #7: A1, A2"
-export function skipLines(excluded) {
+// One log line per issue: "skipping 2 test(s) owned by open #7: A1, A2", or for an open regression issue (regressions:
+// its number is in that set) "skipping 2 test(s) of known regression #12: A1, A2"
+export function skipLines(excluded, { regressions = new Set() } = {}) {
+  const known = new Set([...regressions].map(Number));
   const per = new Map();
   for (const [id, issue] of excluded) per.set(issue, [...(per.get(issue) ?? []), id]);
   return [...per.entries()].sort((a, b) => a[0] - b[0])
-    .map(([issue, ids]) => `skipping ${ids.length} test(s) changed for unmerged #${issue}: ${ids.sort(byId).join(", ")}`);
+    .map(([issue, ids]) => `skipping ${ids.length} test(s) ${known.has(Number(issue)) ? "of known regression" : "owned by open"} #${issue}: ${ids.sort(byId).join(", ")}`);
 }
 
 // summary: [{ id, status }] of a holdout run. Returns { counted, skipped }: skipped are the excluded tests (passing or not)
@@ -203,4 +205,71 @@ export function ownedBy(owners, issue) {
   const n = Number(issue);
   if (!Number.isInteger(n)) return [];
   return Object.keys(owners ?? {}).filter((id) => Number(owners[id]?.issue) === n).sort(byId);
+}
+
+// ---- Known regressions ----
+// A regression the triage filed ("regression on <base>: …" issue on the app repo) keeps failing in every regression run
+// until it's fixed, eating the early-stop failure budget and sending the judge the same known bugs again. So the IDs
+// of each open regression issue are recorded in the ledger as that issue's: regression runs skip them, and the build
+// for that issue scores them. When it closes they're pruned like any other entry
+
+export const REGRESSION_TITLE_PREFIX = "regression on ";
+
+// IDs listed in a regression issue's text: on every line with "ID" or "IDs" followed by a colon ("IDs: A1, A2",
+// "追加の対象 ID: X1, X2", "IDs：A3"), the IDs after the colon. Sorted, without duplicates
+export function regressionIds(text) {
+  const out = new Set();
+  for (const line of String(text ?? "").split("\n")) {
+    const m = line.match(/\bIDs?\s*[:：]\s*(.*)$/);
+    if (!m) continue;
+    for (const t of m[1].matchAll(/\b([A-Z]+\d+)\b/g)) out.add(t[1]);
+  }
+  return [...out].sort(byId);
+}
+
+// The open regression issues among gh's issue list ([{ number, title, body, comments: [{ body }] }]) and their IDs,
+// read from the body and every comment (a later triage comments on an open issue, and people may add IDs).
+// Only issues with the regression title and blindforge's marker. [{ issue, ids }], lowest number first
+export function knownRegressions(issues, { mark = "" } = {}) {
+  return (issues ?? [])
+    .filter((i) => String(i?.title ?? "").startsWith(REGRESSION_TITLE_PREFIX) && (!mark || String(i?.body ?? "").includes(mark)))
+    .map((i) => ({
+      issue: Number(i.number),
+      ids: regressionIds([i.body, ...(i.comments ?? []).map((c) => c?.body)].filter(Boolean).join("\n")),
+    }))
+    .filter((r) => Number.isInteger(r.issue) && r.issue > 0 && r.ids.length)
+    .sort((a, b) => a.issue - b.issue);
+}
+
+// The ledger with the regressions' IDs added as their issue's. An ID another open issue already owns keeps its owner
+// (its build changed the test, or an earlier regression issue lists it); one owned by a closed issue, or by none, is
+// taken. openIssues: the open issue numbers (null: unknown, then only unowned IDs are taken).
+// Returns { owners, added: Map<id, issue> }; owners is a new object
+export function mergeRegressionOwners(owners, regressions, { openIssues = null, at = new Date().toISOString() } = {}) {
+  const open = openIssues ? new Set([...openIssues].map(Number)) : null;
+  const out = { ...(owners ?? {}) };
+  const added = new Map();
+  for (const { issue, ids } of regressions ?? []) {
+    const n = Number(issue);
+    if (!Number.isInteger(n) || n <= 0) continue;
+    for (const id of ids ?? []) {
+      if (!/^[A-Z]+\d+$/.test(id)) continue;
+      const cur = out[id];
+      if (cur) {
+        const owner = Number(cur.issue);
+        if (owner === n) continue;
+        if (!open || open.has(owner)) continue;
+      }
+      out[id] = { issue: n, at };
+      added.set(id, n);
+    }
+  }
+  return { owners: out, added };
+}
+
+// mergeRegressionOwners on the ledger file; writes only when something was added. Returns the added Map<id, issue>
+export function recordRegressionOwners(appName, regressions, { stateDir = DEFAULT_STATE_DIR, openIssues = null, at } = {}) {
+  const { owners, added } = mergeRegressionOwners(readOwners(appName, { stateDir }), regressions, { openIssues, ...(at ? { at } : {}) });
+  if (added.size) writeOwners(appName, owners, stateDir);
+  return added;
 }

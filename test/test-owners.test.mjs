@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  changedTestIds, excludedByOwners, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners, restoreTests, skipLines, splitExcluded, testBlocks,
+  changedTestIds, excludedByOwners, knownRegressions, mergeRegressionOwners, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners,
+  recordOwners, recordRegressionOwners, regressionIds, restoreTests, skipLines, splitExcluded, testBlocks,
 } from "../bin/test-owners.mjs";
 
 const file = (tests, { prefix = 'import { test, expect } from "@playwright/test";\n\n' } = {}) =>
@@ -75,8 +76,12 @@ test("excludedByOwners keeps other open issues' tests, not our own or closed one
 test("skipLines writes one line per issue", () => {
   const m = new Map([["A2", 7], ["B1", 9], ["A1", 7]]);
   assert.deepEqual(skipLines(m), [
-    "skipping 2 test(s) changed for unmerged #7: A1, A2",
-    "skipping 1 test(s) changed for unmerged #9: B1",
+    "skipping 2 test(s) owned by open #7: A1, A2",
+    "skipping 1 test(s) owned by open #9: B1",
+  ]);
+  assert.deepEqual(skipLines(m, { regressions: new Set([9]) }), [
+    "skipping 2 test(s) owned by open #7: A1, A2",
+    "skipping 1 test(s) of known regression #9: B1",
   ]);
   assert.deepEqual(skipLines(new Map()), []);
 });
@@ -132,4 +137,70 @@ test("ownedBy lists the IDs the ledger records for one issue", () => {
   assert.deepEqual(ownedBy(owners, 3), []);
   assert.deepEqual(ownedBy(owners, "regress"), []);
   assert.deepEqual(ownedBy(undefined, 7), []);
+});
+
+test("regressionIds reads the IDs: line and any line like it people add", () => {
+  const body = [
+    "<!-- blindforge -->",
+    "🔁 A regression run found these acceptance tests failing on `main` at `abc1234`.",
+    "",
+    "IDs: A10, A2, B1",
+    "",
+    "- **A2**: the list is empty (C5 is mentioned here but not listed)",
+    "追加の対象 ID: X1, X2",
+    "対象ID：Y3",
+    "Spec IDs: Z4",
+  ].join("\n");
+  assert.deepEqual(regressionIds(body), ["A2", "A10", "B1", "X1", "X2", "Y3", "Z4"]);
+  assert.deepEqual(regressionIds("IDs: A1, A1,  bogus, a2"), ["A1"]);
+  assert.deepEqual(regressionIds("no ids here, A1 B2"), []);
+  assert.deepEqual(regressionIds(undefined), []);
+});
+
+test("knownRegressions keeps open regression issues with the marker, reading the body and comments", () => {
+  const mark = "<!-- blindforge -->";
+  const issues = [
+    { number: 12, title: "regression on main: specs/003-x.md", body: `${mark}\nIDs: C1, C2`, comments: [{ body: `${mark}\nIDs: C3` }, { body: "追加の対象 ID: C4" }] },
+    { number: 5, title: "regression on develop: specs/001-a.md", body: `${mark}\nIDs: A1`, comments: [] },
+    { number: 7, title: "regression on main: no marker", body: "IDs: B1" },
+    { number: 8, title: "Add a regression on main page", body: `${mark}\nIDs: B2` },
+    { number: 9, title: "regression on main: no IDs", body: mark },
+  ];
+  assert.deepEqual(knownRegressions(issues, { mark }), [{ issue: 5, ids: ["A1"] }, { issue: 12, ids: ["C1", "C2", "C3", "C4"] }]);
+  assert.deepEqual(knownRegressions(issues).map((r) => r.issue), [5, 7, 12]);
+  assert.deepEqual(knownRegressions(undefined), []);
+});
+
+test("mergeRegressionOwners takes unowned IDs and IDs of closed issues, never another open issue's", () => {
+  const owners = { A1: { issue: 7, at: "t0" }, A2: { issue: 3, at: "t0" }, A3: { issue: 12, at: "t0" } };
+  const { owners: out, added } = mergeRegressionOwners(owners, [{ issue: 12, ids: ["A1", "A2", "A3", "A4", "bad"] }, { issue: 15, ids: ["A4", "A5"] }],
+    { openIssues: [7, 12, 15], at: "t1" });
+  assert.deepEqual(out, {
+    A1: { issue: 7, at: "t0" }, // #7 is open: its build changed the test
+    A2: { issue: 12, at: "t1" }, // #3 is closed
+    A3: { issue: 12, at: "t0" }, // already #12's
+    A4: { issue: 12, at: "t1" }, // the lower-numbered regression issue listed it first
+    A5: { issue: 15, at: "t1" },
+  });
+  assert.deepEqual([...added], [["A2", 12], ["A4", 12], ["A5", 15]]);
+  assert.equal(owners.A2.issue, 3, "the input is not changed");
+  // Open issues unknown: only unowned IDs are taken
+  assert.deepEqual([...mergeRegressionOwners(owners, [{ issue: 12, ids: ["A2", "A9"] }], { at: "t1" }).added], [["A9", 12]]);
+});
+
+test("recordRegressionOwners writes the ledger only when something is added", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "owners-"));
+  try {
+    recordOwners("app", 7, ["A1"], { stateDir, at: "t0" });
+    const added = recordRegressionOwners("app", [{ issue: 12, ids: ["A1", "B1"] }], { stateDir, openIssues: [7, 12], at: "t1" });
+    assert.deepEqual([...added], [["B1", 12]]);
+    assert.deepEqual(readOwners("app", { stateDir }), { A1: { issue: 7, at: "t0" }, B1: { issue: 12, at: "t1" } });
+    assert.equal(recordRegressionOwners("app", [{ issue: 12, ids: ["B1"] }], { stateDir, openIssues: [7, 12] }).size, 0);
+    assert.deepEqual(ownedBy(readOwners("app", { stateDir }), 12), ["B1"]);
+    // Once #12 closes, its entries are pruned like any other
+    pruneOwners("app", [7], { stateDir });
+    assert.deepEqual(Object.keys(readOwners("app", { stateDir })), ["A1"]);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });
