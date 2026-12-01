@@ -63,3 +63,9 @@ test("the test writer sweeps the suite for tests the spec makes outdated and lis
 test("the judge treats an older test as outdated when the current spec changes behaviour it depends on", () => {
   assert.match(prompt("judge.md"), /changes behaviour the older test depends on without naming its ID/);
 });
+
+test("the test fix has a place for the sweep, and the judge names the cause of an outdated test", () => {
+  assert.match(prompt("holdout-fix.md"), /\{\{sweepNote\}\}/);
+  assert.match(prompt("judge.md"), /"cause": "spec 014: /);
+  assert.match(prompt("judge.md"), /same `cause`, word for word/);
+});

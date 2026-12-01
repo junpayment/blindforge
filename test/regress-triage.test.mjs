@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  DEFAULT_TRIAGE_MAX_IDS, decideTriage, groupBySpec, parseRecentLog, proposedSpecFile, regressionIssue, regressNote, runTriage, sortVerdicts,
-  specsOf, triageBatches, triageNames, triageRows, triageSettings, triageTable, unresolvedIds,
+  DEFAULT_TRIAGE_MAX_IDS, decideTriage, fixOutcome, groupBySpec, parseRecentLog, proposedSpecFile, regressionIssue, regressNote, runTriage, sortVerdicts,
+  specsOf, sweepNote, testCauses, triageBatches, triageNames, triageRows, triageSettings, triageTable, unresolvedIds, withSwept,
 } from "../bin/regress-triage.mjs";
 
 const spec = (rows) => ["# Spec", "", "## Acceptance criteria", "", "| ID | Criterion |", "| --- | --- |", ...rows.map((id) => `| ${id} | something |`)].join("\n");
@@ -164,14 +164,17 @@ test("unresolvedIds and triageNames", () => {
 });
 
 // A stub judge per batch, and recorders for every effect
-function harness(verdicts, { rerun = (ids) => ids.map((id) => ({ id, status: "passed" })), fixOk = true } = {}) {
+function harness(verdicts, { rerun = (ids) => ids.map((id) => ({ id, status: "passed" })), fixOk = true, swept = null } = {}) {
   const calls = { judge: [], fix: [], rerun: [], issues: [], specs: [] };
   let issueNo = 100;
   return {
     calls,
     deps: {
       judge: (batch, n) => { calls.judge.push({ ids: batch.ids, n }); return verdicts(batch, n); },
-      fixTests: (items, { n }) => { calls.fix.push({ ids: items.map((x) => x.id), n }); return fixOk; },
+      fixTests: (items, { n, causes }) => {
+        calls.fix.push({ ids: items.map((x) => x.id), n, ...(swept ? { causes } : {}) });
+        return swept ? { ok: fixOk, swept: swept(items, n) } : fixOk;
+      },
       rerun: (ids) => { calls.rerun.push(ids); return rerun(ids); },
       openIssue: (x) => { calls.issues.push(x); return ++issueNo; },
       proposeSpec: ({ items, n }) => { calls.specs.push({ ids: items.map((x) => x.id), n }); return `https://example.test/spec/${n}`; },
@@ -241,4 +244,84 @@ test("runTriage: batches of at most 15, a judge that fails or says nothing leave
   assert.equal(out.rows.every((r) => r.verdict === "none"), true);
   assert.ok(logs.some((l) => /the judge call failed: judge timed out/.test(l)));
   assert.deepEqual(calls.fix, []);
+});
+
+test("testCauses: the distinct causes of the test items, trimmed, missing or empty ones skipped", () => {
+  const items = [
+    { id: "A1", cause: "spec 004: cards  other than the current one are collapsed\nby default" },
+    { id: "A2", cause: "spec 004: cards other than the current one are collapsed by default" },
+    { id: "A3" },
+    { id: "A4", cause: "  " },
+    { id: "A5", cause: 7 },
+    { id: "B1", cause: "spec 005: the preset list now has 12 items" },
+  ];
+  assert.deepEqual(testCauses(items), ["spec 004: cards other than the current one are collapsed by default", "spec 005: the preset list now has 12 items"]);
+  assert.deepEqual(testCauses([]), []);
+  assert.deepEqual(testCauses(undefined), []);
+  assert.equal(testCauses([{ cause: "x".repeat(500) }])[0].length, 300);
+});
+
+test("sortVerdicts keeps the judge's cause on test items (and works without one)", () => {
+  const s = sortVerdicts({ ids: [{ id: "A1", verdict: "test", toWriter: "w", cause: "spec 004: c" }, { id: "A2", verdict: "test", toWriter: "w" }] }, ["A1", "A2"]);
+  assert.deepEqual(testCauses(s.test), ["spec 004: c"]);
+});
+
+test("sweepNote: empty without causes; otherwise the causes, the whole suite incl. helpers, and the updated-tests file", () => {
+  assert.equal(sweepNote([], ".f"), "");
+  assert.equal(sweepNote(undefined, ".f"), "");
+  const note = sweepNote(["spec 004: cards are collapsed by default"], ".blindforge-updated-tests");
+  assert.match(note, /- spec 004: cards are collapsed by default/);
+  assert.match(note, /every file in `\/work\/tests\/`, including `tests\/helpers\/`/);
+  assert.match(note, /fix the helper once/);
+  assert.match(note, /skip tests you were told not to modify/);
+  assert.match(note, /`\/work\/\.blindforge-updated-tests`/);
+});
+
+test("withSwept and fixOutcome: the re-run takes the fixed IDs and the swept ones not among them", () => {
+  assert.deepEqual(withSwept(["A1", "A2"], ["A2", "C1", "C1", "B3"]), { ids: ["A1", "A2", "C1", "B3"], extra: ["C1", "B3"] });
+  assert.deepEqual(withSwept([], ["C1"]), { ids: ["C1"], extra: ["C1"] });
+  assert.deepEqual(withSwept(["A1"], undefined), { ids: ["A1"], extra: [] });
+  assert.deepEqual(fixOutcome(true), { ok: true, swept: [] });
+  assert.deepEqual(fixOutcome(false), { ok: false, swept: [] });
+  assert.deepEqual(fixOutcome({ ok: true, swept: ["C1"] }), { ok: true, swept: ["C1"] });
+  assert.deepEqual(fixOutcome({ ok: false, swept: ["C1"] }), { ok: false, swept: [] });
+  assert.deepEqual(fixOutcome(null), { ok: false, swept: [] });
+});
+
+test("runTriage: tests swept for the same causes are re-run with the fixed ones, logged, and get their own rows", () => {
+  const ids = ["A1", "A2"];
+  const specOf = specsOf(ids, tests, specs);
+  const lines = [];
+  const { calls, deps } = harness(
+    (batch) => ({ ids: [
+      { id: "A1", verdict: "test", toWriter: "w", cause: "spec 003: cards are collapsed by default" },
+      { id: "A2", verdict: "implementation", toImplementer: "Steps: a." },
+    ] }),
+    { swept: () => ["A1", "C1", "B4", "A2"], rerun: (xs) => xs.map((id) => ({ id, status: id === "B4" ? "failed" : "passed" })) },
+  );
+  const out = runTriage({ ids, specOf, ...deps, log: (l) => lines.push(l) });
+  assert.deepEqual(calls.fix, [{ ids: ["A1"], n: 1, causes: ["spec 003: cards are collapsed by default"] }]);
+  // A1 fixed, then the swept ones; A2 runs too but its own verdict stands
+  assert.deepEqual(calls.rerun, [["A1", "C1", "B4", "A2"]]);
+  assert.ok(lines.includes("regress triage: swept 3 more test(s) for the same causes: C1, B4, A2 (spec 003: cards are collapsed by default)"));
+  assert.deepEqual(out.swept, ["C1", "B4", "A2"]);
+  assert.equal(out.testResults.get("C1"), "passes");
+  assert.equal(out.testResults.get("B4"), "fails");
+  assert.equal(out.testResults.has("A2"), false);
+  assert.deepEqual(out.unresolved, ["A2"]);
+  const byId = Object.fromEntries(out.rows.map((r) => [r.id, r]));
+  assert.equal(byId.C1.verdict, "swept");
+  assert.match(byId.C1.outcome, /passes now/);
+  assert.match(byId.B4.outcome, /still fails/);
+  assert.equal(byId.A2.verdict, "implementation");
+  assert.match(triageTable(out.rows), /test 1, implementation 1, swept 2/);
+});
+
+test("runTriage: a fix that didn't merge sweeps nothing", () => {
+  const ids = ["A1"];
+  const { calls, deps } = harness((batch) => ({ ids: batch.ids.map((id) => ({ id, verdict: "test", toWriter: "w", cause: "c" })) }),
+    { fixOk: false, swept: () => ["C1"] });
+  const out = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...deps });
+  assert.deepEqual(calls.rerun, []);
+  assert.deepEqual(out.swept, []);
 });
