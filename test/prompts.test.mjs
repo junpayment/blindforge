@@ -49,3 +49,17 @@ test("the test writer's and the judge's prompts have a place for the tests of ot
     assert.match(prompt(name), /\{\{protectedNote\}\}/, name);
   }
 });
+
+test("the test writer sweeps the suite for tests the spec makes outdated and lists them in the updated-tests file", () => {
+  for (const name of ["holdout.md", "holdout-spec-update.md"]) {
+    const p = prompt(name);
+    assert.match(p, /removes, renames, moves, hides by default/, name);
+    assert.match(p, /changes the count or order of/, name);
+    assert.match(p, /search the whole holdout suite/, name);
+    assert.match(p, /\/work\/\{\{updatedTestsFile\}\}/, name);
+  }
+});
+
+test("the judge treats an older test as outdated when the current spec changes behaviour it depends on", () => {
+  assert.match(prompt("judge.md"), /changes behaviour the older test depends on without naming its ID/);
+});
