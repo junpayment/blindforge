@@ -57,6 +57,8 @@ import {
   decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, triageNames, triageSettings, triageTable,
 } from "./regress-triage.mjs";
 import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
+import { failFastSettings, joinArgs, maxFailuresArg, ratioEnv, regressOutcome, stopLine, stopNote } from "./regress-stop.mjs";
+import { summarize as summarizeProgress } from "./holdout-progress.mjs";
 import {
   changedTestIds, excludedByOwners, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners, restoreTests, skipLines,
   splitExcluded, UPDATED_TESTS_FILE,
@@ -606,12 +608,13 @@ function runHoldout(ctx, opts = {}) {
   return withHeavySlot(ctx, ctx.issue === "regress" ? "regress" : "holdout", () => runHoldoutNow(ctx, opts));
 }
 
-function runHoldoutNow(ctx, { grep, args, label } = {}) {
+// env: extra environment for the holdout container (regress: the ratio stop, see regress-stop.mjs)
+function runHoldoutNow(ctx, { grep, args, label, env } = {}) {
   // Stop Playwright a little before the container's limit, so a test that hangs still leaves a report
   // (the hung test shows up as timed out) instead of an empty one and a wasted retry
   const limit = holdoutMinutes(ctx);
   const globalTimeout = limit ? Math.max(limit - 3, Math.ceil(limit * 0.9)) * 60_000 : undefined;
-  ctx = { ...ctx, extraEnv: { ...ctx.extraEnv, ...(grep ? { HOLDOUT_GREP: grep } : {}), ...(args ? { HOLDOUT_ARGS: args } : {}),
+  ctx = { ...ctx, extraEnv: { ...ctx.extraEnv, ...env, ...(grep ? { HOLDOUT_GREP: grep } : {}), ...(args ? { HOLDOUT_ARGS: args } : {}),
     ...(globalTimeout ? { HOLDOUT_GLOBAL_TIMEOUT: String(globalTimeout) } : {}) } };
   const report = join(ctx.reportDir, "report.json");
   const progress = join(ctx.reportDir, "progress.jsonl"); // written by reporter/progress-reporter.cjs
@@ -956,14 +959,29 @@ async function regress(appName, { affected, merged } = {}) {
   for (const [id, issue] of owned) if (!unmerged.has(id)) unmerged.set(id, issue);
   ctx.notFlaky = new Set(unmerged.keys());
   const workers = regressWorkersArg(app);
+  // Stop early when something big broke (regressMaxFailures, regressMaxFailureRatio; bin/regress-stop.mjs).
+  // Only here: the triage's re-run and a build's runs still run every test they select
+  const failFast = failFastSettings(app);
+  const args = joinArgs(workers, maxFailuresArg(failFast));
   const runName = affected ? "`blindforge regress`, affected tests only" : "`blindforge regress`, all tests";
-  log(`regress: ${affected ? scope.label : "every hidden test"} against ${app.repo}@${sha}${workers ? ` (${workers})` : ""}`);
+  log(`regress: ${affected ? scope.label : "every hidden test"} against ${app.repo}@${sha}${args ? ` (${args})` : ""}`);
   try {
-    const { summary: all } = runHoldout(ctx, { ...scope, ...(workers ? { args: workers } : {}) });
+    const { summary: reported } = runHoldout(ctx, { ...scope, ...(args ? { args } : {}), env: ratioEnv(failFast) });
+    // Tests Playwright never got to (stopped early, or the time limit) are "not run", not failing
+    let report = null;
+    try { report = JSON.parse(readFileSync(join(ctx.reportDir, "report.json"), "utf8")); } catch { /* summarize already said HARNESS */ }
+    let ratioStop = null;
+    try { ratioStop = summarizeProgress(readFileSync(join(ctx.reportDir, "progress.jsonl"), "utf8")).stop; } catch { /* no progress */ }
+    const outcome = regressOutcome({ summary: reported, report, ratioStop });
+    const all = outcome.summary;
     const split = splitUnmerged(all, unmerged);
     const summary = split.counted;
     const failing = summary.filter((x) => x.status !== "passed").map((x) => x.id);
-    if (!affected) noteFullRegress(app.name, { passed: failing.length === 0 });
+    const notRun = outcome.notRun.filter((id) => !unmerged.has(id));
+    const stop = outcome.stop && { ...outcome.stop, failed: failing.length, notRun: notRun.length, total: summary.length + notRun.length };
+    if (stop) log(stopLine(stop));
+    // A run that left tests out shows nothing about them, so it never counts as a pass
+    if (!affected) noteFullRegress(app.name, { passed: failing.length === 0 && !notRun.length });
     const skippedNote = unmergedNote(split);
     if (skippedNote) log(`regress: ${skippedNote}`);
     const tests = reportTests(join(ctx.reportDir, "report.json"));
@@ -972,7 +990,7 @@ async function regress(appName, { affected, merged } = {}) {
     const title = "regress: acceptance tests failing on main";
     const open = JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--search", `"${title}" in:title`, "--json", "number,title"]))
       .find((i) => i.title === title);
-    if (failing.length === 0) {
+    if (failing.length === 0 && !notRun.length) {
       log(`regress: all ${summary.length} passed${affected ? " (affected tests only)" : ""}`);
       // Only a full run shows that everything passes, so an affected run leaves an open issue as it is
       if (open && !affected) sh("gh", ["issue", "close", String(open.number), "-R", app.repo, "--comment", `${FACTORY_MARK}\n✅ All acceptance tests pass on ${sha}.`]);
@@ -980,7 +998,8 @@ async function regress(appName, { affected, merged } = {}) {
     }
     const body = [
       FACTORY_MARK,
-      `❌ ${failing.length} of ${summary.length} acceptance tests fail on \`${sha}\` (${runName}).`,
+      `❌ ${failing.length} of ${summary.length} acceptance tests ${stop ? "that ran " : ""}fail on \`${sha}\` (${runName}).`,
+      ...(stop ? ["", `⏹ ${stopNote({ ...stop, settings: failFast })}`] : []),
       ...(affected ? ["", `Scope: ${scope.label}. Tests outside this scope were not run.`] : []),
       ...(skippedNote ? ["", `${skippedNote[0].toUpperCase()}${skippedNote.slice(1)} (their implementation isn't on \`${app.baseBranch}\` yet).`] : []),
       "",
@@ -991,7 +1010,7 @@ async function regress(appName, { affected, merged } = {}) {
     let issue = open?.number;
     if (open) sh("gh", ["issue", "comment", String(open.number), "-R", app.repo, "--body", body]);
     else issue = issueNumber(sh("gh", ["issue", "create", "-R", app.repo, "--title", title, "--body", body]));
-    log(`regress: ${failing.length} failing: ${failing.join(", ")}`);
+    log(`regress: ${failing.length} failing${notRun.length ? ` (${notRun.length} not run)` : ""}: ${failing.join(", ")}`);
 
     // Ask the judge about the failures (regressTriage), then put what came of it into the issue's body
     let triage;
@@ -1009,6 +1028,10 @@ async function regress(appName, { affected, merged } = {}) {
       } catch (e) {
         log(`regress triage: could not update the regress issue: ${e.message.split("\n")[0]}`);
       }
+    }
+    if (triage.unresolved && triage.unresolved.length === 0 && notRun.length) {
+      log(`regress: every failure was an outdated test, and they pass after the fix, but ${notRun.length} tests did not run: run regress again`);
+      return 1;
     }
     if (triage.unresolved && triage.unresolved.length === 0) {
       log("regress: every failure was an outdated test, and they pass after the fix");

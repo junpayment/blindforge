@@ -32,6 +32,7 @@ export function summarize(text) {
     phase: "install", total: 0, workers: 0, startedAt: null, endedAt: null,
     passed: 0, flaky: 0, failed: 0, skipped: 0, retrying: 0,
     running: new Map(), failures: [], durations: [],
+    stop: null, // the reporter stopped the run: most tests failed (regressMaxFailureRatio)
   };
   for (const line of text.split("\n")) {
     let e;
@@ -46,7 +47,8 @@ export function summarize(text) {
       if (e.status === "skipped") s.skipped += 1;
       else if (e.status === "passed") e.retry > 0 ? (s.flaky += 1) : (s.passed += 1);
       else if (FAILED.has(e.status)) { s.failed += 1; s.failures.push(e.title); }
-    } else if (e.e === "end") Object.assign(s, { phase: "end", endedAt: e.at });
+    } else if (e.e === "stop") s.stop = { reason: e.reason, failed: e.failed, finished: e.finished, total: e.total, at: e.at };
+    else if (e.e === "end") Object.assign(s, { phase: "end", endedAt: e.at });
   }
   return s;
 }
@@ -84,6 +86,7 @@ export function renderProgress(s, { appStatus, now = Date.now(), maxLines = 8 } 
   out.push(`    ${bar(s, 30)} ${c.bold}${settled}/${s.total}${c.reset} ${pct}%  ${c.dim}${fmt(elapsed)} elapsed, ${eta}${c.reset}`);
   out.push(`    ${c.green}✓ ${s.passed}${c.reset}  ${c.yellow}~ ${s.flaky} flaky${c.reset}  ${c.red}✗ ${s.failed}${c.reset}` +
     `  ${c.dim}- ${s.skipped} skipped  ↻ ${s.retrying} retried  ${s.workers} workers${c.reset}`);
+  if (s.stop) out.push(`    ${c.red}stopping early: ${s.stop.failed} of ${s.stop.finished} finished tests failed${c.reset}`);
   const budget = Math.max(0, maxLines - 3);
   const running = [...s.running.values()].sort((a, b) => a.at - b.at);
   if (running.length && budget) {

@@ -6,8 +6,14 @@
 // It reports only acceptance-criteria IDs, titles and outcomes. Never test source or errors.
 //
 // CommonJS on purpose: Playwright loads it no matter how the holdout project is configured.
+//
+// In a regression run, blindforge also sets BLINDFORGE_STOP_RATIO / BLINDFORGE_STOP_MIN_TESTS
+// (regressMaxFailureRatio / regressMinTestsBeforeRatio). Once enough tests have finished and more than that share of
+// them failed, the reporter writes a "stop" event and sends Playwright's runner SIGINT: Playwright then stops the
+// way it does on Ctrl+C, marks the running tests interrupted and still writes the JSON report.
 
 const { appendFileSync } = require("node:fs");
+const { ratioSettings, shouldStopOnRatio } = require("./fail-fast.cjs");
 
 const FILE = process.env.BLINDFORGE_PROGRESS || "/out/progress.jsonl";
 
@@ -20,8 +26,16 @@ function write(event) {
 }
 
 class ProgressReporter {
+  constructor() {
+    this.stop = ratioSettings(process.env);
+    this.finished = 0;
+    this.failed = 0;
+    this.stopped = false;
+  }
+
   onBegin(config, suite) {
-    write({ e: "begin", total: suite.allTests().length, workers: config.workers });
+    this.total = suite.allTests().length;
+    write({ e: "begin", total: this.total, workers: config.workers });
   }
 
   onTestBegin(test, result) {
@@ -40,6 +54,14 @@ class ProgressReporter {
       settled,
       duration: result.duration,
     });
+    if (!settled || result.status === "skipped" || result.status === "interrupted") return;
+    this.finished += 1;
+    if (result.status === "failed" || result.status === "timedOut") this.failed += 1;
+    if (!this.stopped && shouldStopOnRatio(this, this.stop)) {
+      this.stopped = true;
+      write({ e: "stop", reason: "ratio", failed: this.failed, finished: this.finished, total: this.total, ratio: this.stop.ratio });
+      try { process.kill(process.pid, "SIGINT"); } catch { /* best effort */ }
+    }
   }
 
   onEnd(result) {

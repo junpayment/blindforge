@@ -578,11 +578,32 @@ test("parseRun / sloEvents: regression runs, after a merge (affected / full) or 
     [650, "regress: 1 failing: A9"],
   ], { end: 680 });
   const going = runFile("regress", "main", 700, [[700, "regress: every hidden test against example/app@abc"]]);
-  assert.deepEqual(parseRun(afterMerge).regress, [{ scope: "affected", start: Date.parse(iso(512)), end: Date.parse(iso(532)), waitMs: 3 * MIN }]);
+  assert.deepEqual(parseRun(afterMerge).regress, [{ scope: "affected", start: Date.parse(iso(512)), end: Date.parse(iso(532)), waitMs: 3 * MIN, cut: null }]);
   const ev = sloEvents([afterMerge, byHand, going], { app: "sample-app", since: T0, now: NOW });
   assert.deepEqual(ev.regressAffected, [17 * MIN]);
   assert.deepEqual(ev.regressFull, [80 * MIN]); // the one still going isn't counted
   assert.deepEqual(ev.infraFree, [true]); // regress isn't an issue run
+});
+
+test("parseRun / computeStats / renderStats: regression runs stopped early or at the time limit are counted; the duration SLI still measures them", () => {
+  const early = runFile("regress", "main", 600, [
+    [600, "regress: every hidden test against example/app@abc (--max-failures=60)"],
+    [620, "regress: stopped early after 60 failures (540 of 650 tests not run): something big broke"],
+    [621, "regress: 60 failing (540 not run): A1, A2"],
+  ], { end: 640 });
+  const late = runFile("regress", "main", 700, [
+    [700, "regress: every hidden test against example/app@abc"],
+    [760, "regress: hit its time limit after 3 failures (100 of 650 tests not run)"],
+  ], { end: 765 });
+  const whole = runFile("regress", "main", 800, [[800, "regress: every hidden test against example/app@abc"], [810, "regress: all 650 passed"]], { end: 812 });
+  assert.equal(parseRun(early).regress[0].cut, "early");
+  assert.equal(parseRun(late).regress[0].cut, "time limit");
+  assert.equal(parseRun(whole).regress[0].cut, null);
+  const s = computeStats([early, late, whole], { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual(s.regressRuns, { runs: 3, stoppedEarly: 1, timeLimit: 1 });
+  assert.match(renderStats(s), /regress を途中で止めた\s+2\/3 {2}\(失敗が多くて早めに 1 \/ 時間切れ 1\)/);
+  assert.doesNotMatch(renderStats(computeStats([whole], { app: "sample-app", since: T0, now: NOW })), /regress を途中で止めた/);
+  assert.deepEqual(sloEvents([early, late, whole], { app: "sample-app", since: T0, now: NOW }).regressFull, [40 * MIN, 65 * MIN, 12 * MIN]);
 });
 
 test("computeSlo / renderSlo: a wait still going counts once it is past within; rows with target, actual, budget", () => {

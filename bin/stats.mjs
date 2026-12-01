@@ -96,9 +96,10 @@ const agentE2eOf = (v) => ({ attempts: waitMs(v?.attempts), runs: waitMs(v?.runs
 //   agentE2e: { attempts, runs, ms }: the implementing AI's attempts and the e2e commands it ran in them, with their time
 //             (from the run file; zeros for runs from before it was recorded)
 //   humanStops: [{ at, kind }], incidents: [{ at, kind: infra|stall|flaky }], mergedAt, stopped: infra|stall|other|null
-//   regress:  [{ scope: affected|full, start, end, waitMs }]: regression runs, standalone (`blindforge regress`) or after a
+//   regress:  [{ scope: affected|full, start, end, waitMs, cut }]: regression runs, standalone (`blindforge regress`) or after a
 //             merge (in the build's run file). From the `regress: … against` line to the end of the run; waitMs is the
-//             heavy-slot wait inside it (end null while it's still going)
+//             heavy-slot wait inside it (end null while it's still going); cut: "early" (stopped early because most
+//             tests failed, bin/regress-stop.mjs), "time limit", or null when every test ran
 export function parseRun(raw) {
   const events = Array.isArray(raw?.events) ? raw.events : [];
   const target = String(raw?.target ?? "");
@@ -158,9 +159,11 @@ export function parseRun(raw) {
     if (rs) {
       const prev = run.regress.at(-1);
       if (prev && prev.end === null) prev.end = at;
-      run.regress.push({ scope: rs, start: at, end: null, waitMs: 0 });
+      run.regress.push({ scope: rs, start: at, end: null, waitMs: 0, cut: null });
     } else if ((x = m.match(/^got heavy slot \S+ for regress after waiting (\d+)m/)) && run.regress.at(-1)?.end === null) {
       run.regress.at(-1).waitMs += +x[1] * 60_000;
+    } else if ((x = m.match(/^regress: (stopped early|hit its time limit) after \d+ failures/)) && run.regress.at(-1)) {
+      run.regress.at(-1).cut = x[1] === "stopped early" ? "early" : "time limit";
     }
     const stop = humanStopOf(m);
     if (stop) run.humanStops.push({ at, kind: stop });
@@ -305,6 +308,8 @@ export function computeStats(rawRuns, { app, since, until = null, now = Date.now
   };
 
   const stopped = { infra: windowRuns.filter((r) => r.stopped === "infra").length, stall: windowRuns.filter((r) => r.stopped === "stall").length };
+  // Regression runs (standalone or after a merge) that started in the window, and how many of them were cut short
+  const regressRuns = appRuns.flatMap((r) => r.regress).filter((x) => inWindow(x.start));
 
   return {
     app, since: new Date(since).toISOString(), until: new Date(end).toISOString(), now: new Date(now).toISOString(),
@@ -324,6 +329,11 @@ export function computeStats(rawRuns, { app, since, until = null, now = Date.now
     humanWait: { count: waits.length, closed: closedWaits.length, totalMs: sum(closedWaits), medianMs: median(closedWaits), open: openWaits.length, openMs: sum(openWaits.map((w) => w.ms)), byKind: waitKinds },
     stoppedByInfra: { runs: stopped.infra + stopped.stall, ...stopped },
     slotWait: { build: slotWaits("slotWaitMs"), heavy: slotWaits("heavyWaitMs") },
+    regressRuns: {
+      runs: regressRuns.length,
+      stoppedEarly: regressRuns.filter((x) => x.cut === "early").length,
+      timeLimit: regressRuns.filter((x) => x.cut === "time limit").length,
+    },
     issues: [...merged, ...open].map(({ waits: _w, ...i }) => ({ ...i, firstStart: new Date(i.firstStart).toISOString(), mergedAt: i.mergedAt !== null ? new Date(i.mergedAt).toISOString() : null })),
   };
 }
@@ -386,6 +396,8 @@ export function renderStats(s) {
   if (kinds) row("止まった理由", kinds);
   head("7. インフラで止まった run");
   row("件数", `${s.stoppedByInfra.runs}  (インフラ ${s.stoppedByInfra.infra} / 無応答 ${s.stoppedByInfra.stall})`);
+  const rr = s.regressRuns;
+  if (rr?.stoppedEarly || rr?.timeLimit) row("regress を途中で止めた", `${rr.stoppedEarly + rr.timeLimit}/${rr.runs}  (失敗が多くて早めに ${rr.stoppedEarly} / 時間切れ ${rr.timeLimit})`);
   head("8. スロット待ち（合計 / 中央値 / 待った run 数。フェーズの時間には入らない）");
   for (const [k, name] of [["build", "build スロット"], ["heavy", "heavy スロット"]]) {
     const x = s.slotWait?.[k] ?? { runs: 0, totalMs: 0, medianMs: null };

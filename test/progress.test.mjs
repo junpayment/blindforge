@@ -32,6 +32,8 @@ test("classify: events map to stages", () => {
   assert.equal(classify("Merged: https://example.com/pull/1").stage, "deploy");
   assert.equal(classify("Hit exception paths; waiting for approval: https://example.com/pull/1").waiting, "approval");
   assert.deepEqual(classify("regress: 2 failing: A1, A2"), { stage: "regress", result: "failed", ids: ["A1", "A2"] });
+  assert.deepEqual(classify("regress: 2 failing (540 not run): A1, A2"), { stage: "regress", result: "failed", ids: ["A1", "A2"] });
+  assert.equal(classify("regress: stopped early after 2 failures (540 of 542 tests not run): something big broke").result, undefined);
   assert.equal(classify("\x1b[31msomething else\x1b[0m").stage, undefined);
 });
 
