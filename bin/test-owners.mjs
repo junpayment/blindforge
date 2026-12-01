@@ -1,0 +1,177 @@
+// Which open issue last changed a hidden test, so builds running side by side don't fight over it.
+//
+// A build for issue X merges its holdout changes (new tests, tests of older specs its spec changes, the judge's
+// fixes, repairs, spec updates) into the holdout's base branch at once, but X's implementation reaches the app's base
+// branch only when X merges. Until then a test X changed expects X's behavior, so every other build that scores it
+// (referenced IDs, @golden) and every regression run fails it, and another build's judge may "fix" it back.
+//
+// So each time blindforge merges a holdout change for issue X, it records the IDs whose test code changed in
+// state/<app>.test-owners.json ({ "<ID>": { issue, at } }). While X's issue is open:
+//   - other builds and regression runs still run those tests but leave them out of the verdict (and the judge)
+//   - the test writer working for another issue is told not to touch them, and any change it makes to them anyway is
+//     put back to the base branch's version before the holdout PR is opened
+// Once X's issue is closed (merged), its entries no longer exclude anything and are pruned.
+//
+// IDs come from the test titles ("<ID> description"): a test's block runs from its `test(` call to the next one.
+// Limitation: a change outside every test block (imports and helpers above the first test, or a shared helper file)
+// is attributed to no ID, so it is neither recorded nor protected.
+
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_STATE_DIR = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "state");
+
+const TEST_TITLE = /\btest(?:\.\w+)?\(\s*["'`]([A-Z]+\d+)\s/g;
+const byId = (a, b) => a.localeCompare(b, "en", { numeric: true });
+
+// A test file split into its tests: { prefix, blocks: [{ id, text }] }. prefix is everything before the first test;
+// each block runs from its `test(` to the next test's (or the end of the file). prefix + blocks' text = source
+export function testBlocks(source) {
+  const src = String(source ?? "");
+  const starts = [...src.matchAll(TEST_TITLE)].map((m) => ({ id: m[1], at: m.index }));
+  const prefix = starts.length ? src.slice(0, starts[0].at) : src;
+  const blocks = starts.map((s, i) => ({ id: s.id, text: src.slice(s.at, i + 1 < starts.length ? starts[i + 1].at : src.length) }));
+  return { prefix, blocks };
+}
+
+const textsById = (blocks) => {
+  const m = new Map();
+  for (const b of blocks) m.set(b.id, [...(m.get(b.id) ?? []), b.text]);
+  return m;
+};
+
+// IDs whose test code differs between two versions of a file (added, removed or edited), sorted.
+// Changes in the prefix (imports, helpers above the first test) count for no ID
+export function changedTestIds(oldSource, newSource) {
+  const before = textsById(testBlocks(oldSource).blocks);
+  const after = textsById(testBlocks(newSource).blocks);
+  const out = new Set();
+  for (const id of new Set([...before.keys(), ...after.keys()])) {
+    const a = before.get(id) ?? [];
+    const b = after.get(id) ?? [];
+    if (a.length !== b.length || a.some((t, i) => t !== b[i])) out.add(id);
+  }
+  return [...out].sort(byId);
+}
+
+// Put the blocks of these IDs in newSource back to how they are in oldSource. An ID whose test was added or removed,
+// or that has a different number of blocks, can't be put back block by block and is listed in unrestorable.
+// Returns { text, restored, unrestorable }
+export function restoreTests(oldSource, newSource, ids) {
+  const want = new Set(ids);
+  const before = textsById(testBlocks(oldSource).blocks);
+  const { prefix, blocks } = testBlocks(newSource);
+  const after = textsById(blocks);
+  const restored = new Set();
+  const unrestorable = new Set();
+  for (const id of changedTestIds(oldSource, newSource)) {
+    if (!want.has(id)) continue;
+    const a = before.get(id) ?? [];
+    const b = after.get(id) ?? [];
+    if (a.length && a.length === b.length) restored.add(id);
+    else unrestorable.add(id);
+  }
+  const used = new Map();
+  const text = prefix + blocks.map((blk) => {
+    if (!restored.has(blk.id)) return blk.text;
+    const i = used.get(blk.id) ?? 0;
+    used.set(blk.id, i + 1);
+    return before.get(blk.id)[i];
+  }).join("");
+  return { text, restored: [...restored].sort(byId), unrestorable: [...unrestorable].sort(byId) };
+}
+
+// ---- The ledger: state/<app>.test-owners.json ----
+
+const ownersFile = (appName, stateDir) => join(stateDir, `${appName}.test-owners.json`);
+
+// { "<ID>": { issue, at } }; {} when there is none or it can't be read
+export function readOwners(appName, { stateDir = DEFAULT_STATE_DIR } = {}) {
+  try {
+    const data = JSON.parse(readFileSync(ownersFile(appName, stateDir), "utf8"));
+    const out = {};
+    for (const [id, v] of Object.entries(data ?? {})) {
+      const issue = Number(v?.issue);
+      if (/^[A-Z]+\d+$/.test(id) && Number.isInteger(issue) && issue > 0) out[id] = { issue, at: v.at ?? null };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeOwners(appName, owners, stateDir) {
+  mkdirSync(stateDir, { recursive: true });
+  const file = ownersFile(appName, stateDir);
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(owners, null, 2)}\n`);
+  renameSync(tmp, file);
+}
+
+// Record that issue changed these IDs (the latest change wins). Returns the IDs recorded
+export function recordOwners(appName, issue, ids, { stateDir = DEFAULT_STATE_DIR, at = new Date().toISOString() } = {}) {
+  const n = Number(issue);
+  const list = [...new Set(ids)].filter((id) => /^[A-Z]+\d+$/.test(id));
+  if (!Number.isInteger(n) || n <= 0 || list.length === 0) return [];
+  const owners = readOwners(appName, { stateDir });
+  for (const id of list) owners[id] = { issue: n, at };
+  writeOwners(appName, owners, stateDir);
+  return list.sort(byId);
+}
+
+// Drop the entries of issues that aren't open any more. openIssues must be the full list of open issues
+// (don't call this when it couldn't be read). Returns the number of entries dropped
+export function pruneOwners(appName, openIssues, { stateDir = DEFAULT_STATE_DIR } = {}) {
+  const open = new Set([...openIssues].map(Number));
+  const owners = readOwners(appName, { stateDir });
+  const kept = Object.fromEntries(Object.entries(owners).filter(([, v]) => open.has(v.issue)));
+  const dropped = Object.keys(owners).length - Object.keys(kept).length;
+  if (dropped > 0) writeOwners(appName, kept, stateDir);
+  return dropped;
+}
+
+// ---- Pure selection ----
+
+// Map<id, issue> of the tests changed for an open issue other than self (null: no issue of our own, e.g. regress).
+// openIssues: the open issue numbers. merged: an issue that just merged (GitHub may not have closed it yet)
+export function excludedByOwners(owners, { self = null, openIssues = [], merged = null } = {}) {
+  const open = new Set([...openIssues].map(Number));
+  if (merged !== null && merged !== undefined) open.delete(Number(merged));
+  const out = new Map();
+  for (const id of Object.keys(owners ?? {}).sort(byId)) {
+    const issue = Number(owners[id]?.issue);
+    if (!Number.isInteger(issue) || !open.has(issue)) continue;
+    if (self !== null && self !== undefined && issue === Number(self)) continue;
+    out.set(id, issue);
+  }
+  return out;
+}
+
+// One log line per issue: "skipping 2 test(s) changed for unmerged #7: A1, A2"
+export function skipLines(excluded) {
+  const per = new Map();
+  for (const [id, issue] of excluded) per.set(issue, [...(per.get(issue) ?? []), id]);
+  return [...per.entries()].sort((a, b) => a[0] - b[0])
+    .map(([issue, ids]) => `skipping ${ids.length} test(s) changed for unmerged #${issue}: ${ids.sort(byId).join(", ")}`);
+}
+
+// summary: [{ id, status }] of a holdout run. Returns { counted, skipped }: skipped are the excluded tests (passing or not)
+export function splitExcluded(summary, excluded) {
+  const counted = [];
+  const skipped = [];
+  for (const x of summary) (excluded.has(x.id) ? skipped : counted).push(x);
+  return { counted, skipped };
+}
+
+// For the test writer: the tests it must leave alone. "" when there are none
+export function protectedNote(excluded) {
+  if (!excluded.size) return "";
+  const per = new Map();
+  for (const [id, issue] of excluded) per.set(issue, [...(per.get(issue) ?? []), id]);
+  const list = [...per.entries()].sort((a, b) => a[0] - b[0]).map(([issue, ids]) => `${ids.sort(byId).join(", ")} (#${issue})`).join("; ");
+  return [
+    `**Do not modify these tests: they are being changed for another open issue** whose implementation isn't merged yet: ${list}.`,
+    "They may expect behavior that isn't on the base branch yet; that is expected and not yours to fix. Any change you make to them is discarded.",
+  ].join(" ");
+}

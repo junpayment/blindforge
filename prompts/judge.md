@@ -24,6 +24,8 @@ You are the only role that sees both sides. The implementing AI never sees the t
 
 {{regressNote}}
 
+{{protectedNote}}
+
 ## How to decide
 
 The **spec is the contract**. Judge the test and the implementation against it, never against each other. The implementation's current behavior is not evidence of what the spec means.

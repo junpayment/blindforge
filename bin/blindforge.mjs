@@ -57,6 +57,9 @@ import {
   decideTriage, parseRecentLog, proposedSpecFile, regressNote, runTriage, specsOf, triageNames, triageSettings, triageTable,
 } from "./regress-triage.mjs";
 import { skipUnmerged, splitUnmerged, unmergedIds, unmergedNote } from "./unmerged-specs.mjs";
+import {
+  changedTestIds, excludedByOwners, protectedNote, pruneOwners, readOwners, recordOwners, restoreTests, skipLines, splitExcluded,
+} from "./test-owners.mjs";
 import { isSpecFile, mergeIds, nextSpecNumber, otherSpecPrs, specBranch, specTextIds, takenByOpenPrs } from "./open-spec-prs.mjs";
 import { blindforgeCommit } from "./stats.mjs";
 import {
@@ -855,12 +858,13 @@ function appSpecs(appDir) {
 }
 
 // After a pass: run this spec's tests a few more times without retries. Returns the IDs that failed at least once
-function confirmStable(ctx) {
+function confirmStable(ctx, excluded = new Map()) {
   const times = ctx.app.repeatCheck ?? 3;
-  if (!times) return [];
+  const ids = ctx.target.ids.filter((id) => !excluded.has(id));
+  if (!times || !ids.length) return [];
   const rctx = { ...ctx, reportDir: `${ctx.reportDir}-repeat` };
   mkdirSync(rctx.reportDir, { recursive: true });
-  runHoldout(rctx, { grep: idGrep(ctx.target.ids), args: `--retries=0 --repeat-each=${times}`, label: `this spec's tests ${times} more times, no retries` });
+  runHoldout(rctx, { grep: idGrep(ids), args: `--retries=0 --repeat-each=${times}`, label: `this spec's tests ${times} more times, no retries` });
   const failing = reportTests(join(rctx.reportDir, "report.json")).filter((t) => t.status === "unexpected");
   noteFlaky(ctx, failing, `failed when repeated ${times} times`);
   return [...new Set(failing.map((t) => t.id))];
@@ -927,6 +931,10 @@ async function regress(appName, { affected, merged } = {}) {
   // Tests of specs whose issue is still open (a build in progress merged them into the holdout; the implementation
   // isn't on the base branch yet) run, but are left out of the verdict, the issue and the flaky ledger
   const unmerged = skipUnmerged(app) ? openSpecIds(app, ctx.workspace, merged) : new Map();
+  // Tests an open issue's build changed (bin/test-owners.mjs) expect that issue's behavior: left out the same way
+  const owned = ownedExclusions(ctx, { merged });
+  for (const line of skipLines(owned)) log(`regress: ${line}`);
+  for (const [id, issue] of owned) if (!unmerged.has(id)) unmerged.set(id, issue);
   ctx.notFlaky = new Set(unmerged.keys());
   const workers = regressWorkersArg(app);
   const runName = affected ? "`blindforge regress`, affected tests only" : "`blindforge regress`, all tests";
@@ -1119,12 +1127,104 @@ function proposeRegressSpecChange(ctx, items, verdict, { dir, branch, sha, specF
 // One gh call per regress. If gh fails, nothing is skipped (every failure counts, as before)
 function openSpecIds(app, workspace, merged) {
   const specs = appSpecs(workspace);
-  try {
-    const open = JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--limit", "1000", "--json", "number"]));
-    return unmergedIds({ specs, openIssues: open.map((i) => i.number).filter((n) => String(n) !== String(merged)) });
-  } catch (e) {
-    log(`regress: could not list open issues, so no test is skipped as unmerged: ${e.message.split("\n")[0]}`);
+  const open = openIssues(app);
+  if (!open) {
+    log("regress: could not list open issues, so no test is skipped as unmerged");
     return new Map();
+  }
+  return unmergedIds({ specs, openIssues: open.filter((n) => String(n) !== String(merged)) });
+}
+
+// The app repo's open issue numbers, or null when gh fails. Cached for a few minutes, so a build that scores (and asks
+// for its score key) many times makes one call; an issue that merges meanwhile is seen at most that late
+const OPEN_ISSUES_TTL_MS = 5 * 60_000;
+const openIssuesCache = new Map();
+function openIssues(app) {
+  const hit = openIssuesCache.get(app.repo);
+  if (hit && Date.now() - hit.at < OPEN_ISSUES_TTL_MS) return hit.numbers;
+  try {
+    const numbers = JSON.parse(sh("gh", ["issue", "list", "-R", app.repo, "--state", "open", "--limit", "1000", "--json", "number"]))
+      .map((i) => Number(i.number));
+    openIssuesCache.set(app.repo, { at: Date.now(), numbers });
+    return numbers;
+  } catch (e) {
+    log(`Could not list the open issues: ${e.message.split("\n")[0]}`);
+    return null;
+  }
+}
+
+// ---- Tests changed for an open issue (bin/test-owners.mjs) ----
+// testOwners (default true): record which issue changed which hidden test, and keep other builds off those tests
+const testOwnersOn = (app) => app?.testOwners !== false;
+
+// Map<id, issue> of the tests changed for an open issue other than ctx.issue. Empty when off, or when gh fails
+// (then nothing is skipped, as before). Entries of issues that are no longer open are pruned on the way
+function ownedExclusions(ctx, { merged = null } = {}) {
+  if (!testOwnersOn(ctx.app)) return new Map();
+  const owners = readOwners(ctx.app.name, { stateDir: STATE_DIR });
+  if (!Object.keys(owners).length) return new Map();
+  const open = openIssues(ctx.app);
+  if (!open) return new Map();
+  try {
+    pruneOwners(ctx.app.name, open, { stateDir: STATE_DIR });
+  } catch { /* pruning is housekeeping */ }
+  return excludedByOwners(owners, { self: typeof ctx.issue === "number" ? ctx.issue : null, openIssues: open, merged });
+}
+
+// For the test writer's prompts
+const ownedNote = (ctx) => protectedNote(ownedExclusions(ctx));
+
+// A file at a revision ("<ref>:<path>"), exactly as stored (sh trims), or null when it isn't there
+function gitShow(dir, spec) {
+  const res = spawnSync("git", ["-C", dir, "show", spec], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  return res.status === 0 ? res.stdout : null;
+}
+
+// IDs whose test code differs between ref and HEAD in the holdout clone (files under tests/)
+function holdoutChangedIds(dir, ref) {
+  const show = (spec) => gitShow(dir, spec) ?? "";
+  const files = sh("git", ["-C", dir, "diff", "--name-only", "--no-renames", ref, "HEAD", "--", "tests"]).split("\n").filter(Boolean);
+  return [...new Set(files.flatMap((f) => changedTestIds(show(`${ref}:${f}`), show(`HEAD:${f}`))))];
+}
+
+// Before a holdout PR is opened: put the tests another open issue changed back to the base branch's version, so this
+// change can't undo (or redo) that issue's change. The writer was told not to touch them; this catches it if it did.
+// Runs after the base branch is merged in. Returns the IDs put back
+function guardOwnedTests(ctx) {
+  const excluded = ownedExclusions(ctx);
+  if (!excluded.size) return [];
+  const dir = ctx.holdout;
+  const ref = `origin/${ctx.app.baseBranch}`;
+  const show = (spec) => gitShow(dir, spec);
+  const files = sh("git", ["-C", dir, "diff", "--name-only", "--no-renames", ref, "HEAD", "--", "tests"]).split("\n").filter(Boolean);
+  const restored = [];
+  for (const f of files) {
+    const before = show(`${ref}:${f}`);
+    const after = show(`HEAD:${f}`);
+    if (before === null || after === null) continue;
+    const r = restoreTests(before, after, [...excluded.keys()]);
+    if (r.unrestorable.length) {
+      log(`holdout: ⚠️ ${f}: this change adds or removes ${r.unrestorable.join(", ")}, tests being changed for another open issue (${r.unrestorable.map((id) => `#${excluded.get(id)}`).join(", ")}). Could not put them back`);
+    }
+    if (!r.restored.length) continue;
+    writeFileSync(join(dir, f), r.text);
+    restored.push(...r.restored);
+  }
+  if (!restored.length) return [];
+  sh("git", ["-C", dir, "add", "--", "tests"]);
+  sh("git", ["-C", dir, "commit", "-q", "-m", `holdout: keep tests changed for other open issues as they are (${typeof ctx.issue === "number" ? `issue #${ctx.issue}` : ctx.issue})`]);
+  log(`holdout: ⚠️ put back ${restored.join(", ")}: they are being changed for ${[...new Set(restored.map((id) => `#${excluded.get(id)}`))].join(", ")}, not this issue's to change`);
+  return restored;
+}
+
+// After a holdout PR of an issue merged: record the IDs it changed as that issue's
+function noteOwners(ctx, ids) {
+  if (!testOwnersOn(ctx.app) || typeof ctx.issue !== "number" || !ids.length) return;
+  try {
+    const recorded = recordOwners(ctx.app.name, ctx.issue, ids, { stateDir: STATE_DIR });
+    if (recorded.length) log(`holdout: ${recorded.length} test(s) recorded as changed for #${ctx.issue} until it merges: ${recorded.join(", ")}`);
+  } catch (e) {
+    log(`holdout: could not record the changed tests (${e.message.split("\n")[0]}). Carrying on`);
   }
 }
 
@@ -1140,12 +1240,18 @@ function scoreNow(ctx, { skipGates = false } = {}) {
   if (!skipGates && !runGatesRetryingUnrelated(ctx)) {
     return { gates: false, passed: false, empty: false, ids: [], failures: gatesFeedbackFromLog(readGatesLog(ctx), 10, { confirmedReal: ctx.confirmedReal }) };
   }
-  const { passed, empty, summary } = runHoldout(ctx, buildScope(ctx));
+  // Tests another open issue changed (bin/test-owners.mjs) run, but don't count: they expect that issue's behavior
+  const excluded = ownedExclusions(ctx);
+  for (const line of skipLines(excluded)) log(`holdout: ${line}`);
+  const run = runHoldout({ ...ctx, notFlaky: new Set(excluded.keys()) }, buildScope(ctx));
+  const summary = splitExcluded(run.summary, excluded).counted;
+  const empty = summary.length === 0;
+  const passed = summary.every((x) => x.status === "passed");
   writeFileSync(join(ctx.reportDir, "holdout-result.json"), JSON.stringify(summary));
   const ids = summary.filter((x) => x.status !== "passed").map((x) => x.id);
   if (passed && !empty) {
     // Passing once isn't enough: repeat this spec's tests without retries to catch flaky tests and racy code
-    const unstable = confirmStable(ctx);
+    const unstable = confirmStable(ctx, excluded);
     if (unstable.length > 0) {
       return { gates: true, passed: false, empty, intermittent: true, ids: unstable, failures: `Failed holdout scenarios when repeated (intermittent): ${unstable.join(", ")}` };
     }
@@ -1164,7 +1270,7 @@ function currentScoreKey(ctx, { requireClean = false } = {}) {
   return scoreKey({
     workspaceTree: gitTree(ctx.workspace, { requireClean }),
     holdoutTree: gitTree(ctx.holdout),
-    selection: { grep: buildScope(ctx).grep ?? "(all)", repeatCheck: ctx.app.repeatCheck ?? 3 },
+    selection: { grep: buildScope(ctx).grep ?? "(all)", repeatCheck: ctx.app.repeatCheck ?? 3, excluded: [...ownedExclusions(ctx).keys()] },
     specHash,
   });
 }
@@ -1507,12 +1613,22 @@ function landHoldoutPr(ctx, wctx, url) {
 }
 
 // Push the holdout clone's current branch as a PR to the holdout repo and merge it
+// Tests another open issue changed are put back first (guardOwnedTests); if nothing is left, no PR (returns null).
+// The IDs the merged change touched are recorded as this issue's (noteOwners)
 function mergeHoldoutBranch(ctx, wctx, title, body) {
   syncHoldout(ctx, wctx);
+  guardOwnedTests(ctx);
+  const ref = `origin/${ctx.app.baseBranch}`;
+  if (spawnSync("git", ["-C", ctx.holdout, "diff", "--quiet", ref, "HEAD", "--", "tests", "scenarios"]).status === 0) {
+    log("holdout: nothing left to merge");
+    return null;
+  }
+  const changed = holdoutChangedIds(ctx.holdout, ref);
   const url = openPr(wctx, { draft: false, force: true, repo: ctx.app.holdoutRepo, title, body });
   landHoldoutPr(ctx, wctx, url);
   log(`Merged the holdout: ${url}`);
   setStatus({ pr: undefined });
+  noteOwners(ctx, changed);
   return url;
 }
 
@@ -1529,7 +1645,7 @@ function askJudge(ctx, ids, { reportDir = ctx.reportDir, dirName, specFile, hist
   writeFileSync(join(dir, "history.md"), history);
   const jctx = { ...ctx, reportDir: dir };
   runAgent(jctx, render("judge.md", { specFile, ids: ids.map((id) => `- ${id}`).join("\n"), gatesNote, priorHints,
-    escalation, attachments: attachmentsNote(attachments), regressNote,
+    escalation, attachments: attachmentsNote(attachments), regressNote, protectedNote: ownedNote(ctx),
   }), "judge", "judge");
   let verdict = null;
   try { verdict = JSON.parse(readFileSync(join(dir, "verdict.json"), "utf8")); } catch { /* none, or unreadable */ }
@@ -1641,7 +1757,7 @@ function fixTestsFromJudge(ctx, items, dir, n = 1, {
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(dir, "writer"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   const findings = items.map((x) => `- **${x.id}**: ${x.toWriter}`).join("\n");
-  runAgent(wctx, render("holdout-fix.md", { findings }), "judge", "holdout-writer");
+  runAgent(wctx, render("holdout-fix.md", { findings, protectedNote: ownedNote(ctx) }), "judge", "holdout-writer");
   if (!commitHoldout(ctx.holdout, `holdout: fix tests flagged by the judge (${label})`)) {
     log("judge: the test writer changed nothing");
     return false;
@@ -1654,12 +1770,11 @@ function fixTestsFromJudge(ctx, items, dir, n = 1, {
     return false;
   }
   lintWriterChange(ctx, wctx, "judge");
-  mergeHoldoutBranch(ctx, wctx, `holdout: fix tests flagged by the judge (${ref})`, [
+  return mergeHoldoutBranch(ctx, wctx, `holdout: fix tests flagged by the judge (${ref})`, [
     `🤖 The judge found that these tests didn't check what ${about} says. The test writer fixed them against the spec (it never saw the implementation).`,
     "",
     findings,
-  ].join("\n"));
-  return true;
+  ].join("\n")) !== null;
 }
 
 // A test fix broke tests that used to pass. Show the writer their errors (its own tests, so it may see them) and let it repair them
@@ -1676,15 +1791,14 @@ function repairTestRegression(ctx, ids, n = 1) {
     "",
     review.text,
   ].join("\n");
-  runAgent(wctx, render("holdout-fix.md", { findings }), "judge", "holdout-writer");
+  runAgent(wctx, render("holdout-fix.md", { findings, protectedNote: ownedNote(ctx) }), "judge", "holdout-writer");
   if (!commitHoldout(ctx.holdout, `holdout: repair tests broken by the judge fix (issue #${ctx.issue})`)) {
     log("judge: the test writer changed nothing in the repair");
     return false;
   }
   lintWriterChange(ctx, wctx, "judge");
-  mergeHoldoutBranch(ctx, wctx, `holdout: repair tests broken by the judge fix (${ctx.app.repo}#${ctx.issue})`,
-    `🤖 The previous test fix broke ${ids.join(", ")}, which passed before it. The test writer repaired them.`);
-  return true;
+  return mergeHoldoutBranch(ctx, wctx, `holdout: repair tests broken by the judge fix (${ctx.app.repo}#${ctx.issue})`,
+    `🤖 The previous test fix broke ${ids.join(", ")}, which passed before it. The test writer repaired them.`) !== null;
 }
 
 // Spec findings: open a PR with the judge's corrected spec (a human merges it), and stop with the implementation as a draft
@@ -1738,7 +1852,7 @@ function updateTestsForSpecChange(ctx, diff) {
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(ctx.reportRoot, "spec-update"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   log(`${ctx.target.file} changed since the implementation started. Updating its tests`);
-  runAgent(wctx, render("holdout-spec-update.md", { specFile: ctx.target.file, diff }), 0, "holdout-writer");
+  runAgent(wctx, render("holdout-spec-update.md", { specFile: ctx.target.file, diff, protectedNote: ownedNote(ctx) }), 0, "holdout-writer");
   if (!commitHoldout(ctx.holdout, `holdout: follow the corrected ${ctx.target.file} (issue #${ctx.issue})`)) {
     log("The test writer changed nothing for the spec update");
     return;
@@ -2081,7 +2195,9 @@ async function holdout(appName, issue) {
     ? affectedIds({ ownIds: target.ids, specText: specTextIn(ctx.appSrc, target.file), knownIds: holdoutTestIds(ctx.holdout) })
     : { referencedIds: [] };
   if (referencedIds.length) log(`${target.file}: mentions tests of earlier specs (${referencedIds.join(", ")}); the writer updates any whose criteria it changes`);
-  let prompt = render("holdout.md", { specFile: target.file, ids: target.ids.join(", "), referencedNote: referencedNote(referencedIds) });
+  let prompt = render("holdout.md", {
+    specFile: target.file, ids: target.ids.join(", "), referencedNote: referencedNote(referencedIds), protectedNote: ownedNote(ctx),
+  });
   let reviewed = false;
   let lastCheck = null; // { sha, summary } of the last check run that got past the harness
   for (let attempt = 1; attempt <= app.maxAttempts; attempt++) {
@@ -2165,6 +2281,8 @@ async function holdout(appName, issue) {
     });
     // Other tests may have been merged into the holdout meanwhile; bring them in (a conflict goes to the AI)
     syncHoldout(ctx, ctx);
+    guardOwnedTests(ctx);
+    const changed = holdoutChangedIds(ctx.holdout, `origin/${app.baseBranch}`);
     const url = openPr(ctx, {
       draft: false,
       force: true,
@@ -2186,6 +2304,7 @@ async function holdout(appName, issue) {
       ].join("\n"),
     });
     landHoldoutPr(ctx, ctx, url);
+    noteOwners(ctx, changed);
     rmSync(base, { recursive: true, force: true });
     log(`Merged the holdout: ${url}`);
     return 0;

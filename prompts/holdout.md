@@ -7,6 +7,8 @@ You are the acceptance-test (holdout) agent. **You do not implement the app.** Y
 
 {{referencedNote}}
 
+{{protectedNote}}
+
 ## Steps
 
 1. Read `/work/README.md`, `/work/playwright.config.ts`, and the existing tests and helpers in `/work/tests/` (`/work/tests/helpers/`). Match the style of the existing tests

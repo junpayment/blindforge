@@ -6,6 +6,8 @@ You are the acceptance-test (holdout) agent. **You do not implement the app**, a
 {{diff}}
 ```
 
+{{protectedNote}}
+
 ## Rules
 
 - Update only the tests whose acceptance criteria (or the contract they rely on) changed above. Leave the other tests alone.
