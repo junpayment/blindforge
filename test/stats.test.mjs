@@ -735,3 +735,17 @@ test("computeSeries / --by: one row per local day or week; the rows add up to th
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("parseRun: hidden tests run by a regression inside a build are the regress phase, not holdout", () => {
+  const raw = runFile("build", 7, 0, [
+    [0, "attempt 1: agent is working…"],
+    [10, "holdout: acceptance tests (2 IDs of specs/007-z.md + @golden)"],
+    [14, "attempt 1: passed"],
+    [15, "Merged: https://example.com/app/pull/7"],
+    [16, "regress: every hidden test against example/app@abc1234"],
+    [16, "holdout: acceptance tests (all tests)"],
+    [46, "regress: all 10 passed"],
+  ], { end: 47 });
+  const r = parseRun(raw);
+  assert.deepEqual(r.phases.map((p) => [p.phase, p.end - p.start]), [["agent", 600_000], ["holdout", 240_000], ["regress", 1_800_000]]);
+});
