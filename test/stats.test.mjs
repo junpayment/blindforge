@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   computeStats, dur, errorCause, failureCause, ghIssueInfo, humanStopOf, isWaitLine, median, parseArgs, parseRun, percentile, phaseOf,
-  readRuns, renderStats, statsMain, width, parseTime, isIsoTime, compareSplit, computeCompare, renderCompare, blindforgeCommit, localTime,
+  readRuns, renderStats, statsMain, computeSeries, renderSeries, bucketStarts, width, parseTime, isIsoTime, compareSplit, computeCompare, renderCompare, blindforgeCommit, localTime,
   parseDuration, parseSlo, sloEvents, evaluateSli, computeSlo, renderSlo, regressScopeOf,
 } from "../bin/stats.mjs";
 
@@ -271,7 +271,7 @@ test("renderStats prints every KPI; parseArgs; statsMain reads a state dir and p
   assert.equal(parseArgs(["sample-app"], now).since, now - 7 * DAY);
   assert.equal(parseArgs(["sample-app", "--since", "3d"], now).since, now - 3 * DAY);
   assert.deepEqual(parseArgs(["sample-app", "--since", "2026-03-01", "--json", "--gh", "--state-dir", "/x"], now),
-    { app: "sample-app", since: Date.parse("2026-03-01"), until: null, compare: null, json: true, gh: true, stateDir: "/x", slo: false, check: false, windowGiven: true });
+    { app: "sample-app", since: Date.parse("2026-03-01"), until: null, compare: null, json: true, gh: true, stateDir: "/x", slo: false, check: false, windowGiven: true, by: null });
   assert.throws(() => parseArgs([], now), /usage/);
   assert.throws(() => parseArgs(["a", "--since", "someday"], now), /not a date/);
   assert.throws(() => parseArgs(["a", "--bogus"], now), /unknown option/);
@@ -695,6 +695,42 @@ test("statsMain: section 9 from the app config's slo; --slo prints only it, --sl
     assert.throws(() => run(["sample-app", "--slo"], app(undefined)), /no slo in apps\/sample-app\.yaml/);
     assert.throws(() => run(["sample-app", "--check"], app(ok)), /--check works only with --slo/);
     assert.throws(() => run(["sample-app", "--slo", "--compare", iso(150)], app(ok)), /--slo doesn't work with --compare/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("computeSeries / --by: one row per local day or week; the rows add up to the whole window", () => {
+  const s = computeSeries(ALL, { app: "sample-app", since: T0 - DAY, until: NOW, now: NOW });
+  const total = (k) => s.rows.reduce((n, r) => n + r[k], 0);
+  // Six issue runs; five finished (the running one isn't); ok: #1, the resume of #2 and #5 (failed #2 and error #3 aren't)
+  assert.deepEqual([total("runs"), total("finished"), total("ok"), total("merged")], [6, 5, 3, 2]);
+  assert.equal(total("stoppedByInfra"), 1);
+  const busy = s.rows.find((r) => r.runs > 0);
+  assert.ok(busy.runMedianMs > 0);
+  // Buckets start at local midnight, a day apart (a week apart from a Monday with --by week)
+  const days = bucketStarts(T0, T0 + 3 * DAY, "day");
+  assert.ok(days.length >= 3 && days.every((t) => new Date(t).getHours() === 0 && new Date(t).getMinutes() === 0));
+  const weeks = bucketStarts(T0, T0 + 20 * DAY, "week");
+  assert.ok(weeks.every((t) => new Date(t).getDay() === 1));
+  assert.ok(weeks[0] <= T0 && weeks.length >= 3);
+  const text = renderSeries(s);
+  assert.match(text, /--by day/);
+  assert.equal(text.split("\n").length, 2 + s.rows.length);
+
+  const now = Date.parse("2026-03-10T00:00:00Z");
+  assert.equal(parseArgs(["a", "--by", "week"], now).by, "week");
+  assert.throws(() => parseArgs(["a", "--by", "month"], now), /day or week/);
+  assert.throws(() => parseArgs(["a", "--by", "day", "--slo"], now), /--by doesn't work/);
+
+  const dir = mkdtempSync(join(tmpdir(), "stats-test-"));
+  try {
+    ALL.forEach((r, i) => writeFileSync(join(dir, `r${i}.json`), JSON.stringify(r)));
+    let printed = "";
+    statsMain("/nonexistent", ["sample-app", "--since", iso(-DAY / 60_000), "--by", "day", "--json", "--state-dir", dir], { now: NOW, out: (x) => (printed = x) });
+    const j = JSON.parse(printed);
+    assert.equal(j.step, "day");
+    assert.equal(j.rows.reduce((n, r) => n + r.runs, 0), 6);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
