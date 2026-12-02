@@ -30,7 +30,7 @@ import {
   memoryPerBuildGB, recordAlive, SLOT_COMMANDS, slotCount, slotsDisabled,
 } from "./slots.mjs";
 import { ownStartedAt } from "./liveness.mjs";
-import { fullRegressDue, regressMode, runFullRegressIfDue } from "./regress-scope.mjs";
+import { fullRegressDue, fullRunPassedOn, regressMode, runFullRegressIfDue } from "./regress-scope.mjs";
 
 const GH_TIMEOUT_MS = 60_000;
 const POLL_DEPS_MS = 3 * 60_000; // how often an open dependency outside the queue is checked again
@@ -255,6 +255,16 @@ function readActivity(stateDir) {
   return { states, slotHolders };
 }
 
+// The commits at the tip of the base branch of the app and the holdout now ({ app, holdout } full shas), or null
+function remoteShas(app) {
+  try {
+    const tip = (repo) => gh(["api", `repos/${repo}/commits/${app.baseBranch}`, "--jq", ".sha"]).trim();
+    return { app: tip(app.repo), holdout: tip(app.holdoutRepo) };
+  } catch {
+    return null;
+  }
+}
+
 // Once the queue drains: with regressAfterMerge "affected", the full regression run that was put off
 // (runFullRegressIfDue decides whether merges since the last full run need one). --regress-at-end runs it
 // even when nothing is due. The run is a `blindforge regress <app>` child process. Returns its exit code or null.
@@ -294,6 +304,13 @@ async function regressAtEnd(root, app, { force, log, mark, isStopping, sleep }) 
       return null;
     }
     if (action === "run") {
+      // Asked for (--regress-at-end) but not due, and the last full run passed on the very commits of the app and the
+      // holdout that are there now (another queue ran it): a second run would only repeat it
+      if (!due && force && fullRunPassedOn(app.name, remoteShas(app), { stateDir })) {
+        mark("skipped");
+        log(`regress: full run skipped: the last full run already passed on the current ${app.baseBranch} of the app and the holdout`);
+        return null;
+      }
       mark("running");
       const code = due ? await runFullRegressIfDue(app, runRegress, { stateDir, log }) : null;
       return code === null && force ? runRegress(app.name) : code;

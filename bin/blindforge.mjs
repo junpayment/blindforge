@@ -1144,7 +1144,7 @@ async function regress(appName, { affected, merged } = {}) {
     const stop = outcome.stop && { ...outcome.stop, failed: failing.length, notRun: notRun.length, total: summary.length + notRun.length };
     if (stop) log(stopLine(stop));
     // A run that left tests out shows nothing about them, so it never counts as a pass
-    if (!affected) noteFullRegress(app.name, { passed: failing.length === 0 && !notRun.length });
+    if (!affected) noteFullRegress(app.name, { passed: failing.length === 0 && !notRun.length, shas: testedShas(ctx) });
     // Tests excluded from the run aren't in the report, so the note counts them from the exclusion (plus any the
     // post-filter still dropped)
     const skippedNote = unmergedNote(withExcluded(split, exclusion.ids, unmerged), { excluded: exclusion.ids.length > 0 });
@@ -1200,7 +1200,7 @@ async function regress(appName, { affected, merged } = {}) {
     }
     if (triage.unresolved && triage.unresolved.length === 0) {
       log("regress: every failure was an outdated test that passes after the fix, or didn't repeat on a re-run");
-      if (!affected) noteFullRegress(app.name, { passed: true });
+      if (!affected) noteFullRegress(app.name, { passed: true, shas: testedShas(ctx) });
       if (issue && !affected) {
         sh("gh", ["issue", "close", String(issue), "-R", app.repo, "--comment", `${FACTORY_MARK}\n✅ Every failure was an outdated test (fixed in the holdout) or didn't repeat on a re-run. They pass on ${sha}.`]);
       }
@@ -1225,6 +1225,18 @@ function recentChanges(ctx) {
   } catch (e) {
     log(`regress triage: could not read the recent changes: ${e.message.split("\n")[0]}`);
     return { commits: [] };
+  }
+}
+
+// The app and holdout commits a regression run tested (the holdout's HEAD: after a triage re-run, the fixed one), or null
+function testedShas(ctx) {
+  try {
+    return {
+      app: sh("git", ["-C", ctx.workspace, "rev-parse", "HEAD"]).trim(),
+      holdout: sh("git", ["-C", ctx.holdout, "rev-parse", "HEAD"]).trim(),
+    };
+  } catch {
+    return null;
   }
 }
 

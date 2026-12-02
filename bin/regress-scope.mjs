@@ -46,9 +46,10 @@ export function readRegressCount(appName, { stateDir = DEFAULT_STATE_DIR } = {})
       mergesSinceFull: Number.isInteger(data.mergesSinceFull) ? data.mergesSinceFull : 0,
       lastFullAt: data.lastFullAt ?? null,
       lastPassAt: data.lastPassAt ?? null,
+      lastPassShas: data.lastPassShas && typeof data.lastPassShas === "object" ? data.lastPassShas : null,
     };
   } catch {
-    return { mergesSinceFull: 0, lastFullAt: null, lastPassAt: null };
+    return { mergesSinceFull: 0, lastFullAt: null, lastPassAt: null, lastPassShas: null };
   }
 }
 
@@ -75,9 +76,22 @@ export function planRegressAfterMerge(app, { stateDir = DEFAULT_STATE_DIR } = {}
 
 // Record that a full regression run finished (pass or fail; its failures went into the issue).
 // passed: everything passed, so lastPassAt moves too (the regress triage lists the changes since then for the judge)
-export function noteFullRegress(appName, { stateDir = DEFAULT_STATE_DIR, at = new Date().toISOString(), passed = false } = {}) {
-  const { lastPassAt } = readRegressCount(appName, { stateDir });
-  writeRegressCount(appName, { mergesSinceFull: 0, lastFullAt: at, lastPassAt: passed ? at : lastPassAt }, stateDir);
+// shas: { app, holdout } commits the run tested (both full shas); kept with a pass, so a later --regress-at-end can see
+// that nothing changed since (fullRunPassedOn)
+export function noteFullRegress(appName, { stateDir = DEFAULT_STATE_DIR, at = new Date().toISOString(), passed = false, shas = null } = {}) {
+  const { lastPassAt, lastPassShas } = readRegressCount(appName, { stateDir });
+  writeRegressCount(appName, {
+    mergesSinceFull: 0, lastFullAt: at,
+    lastPassAt: passed ? at : lastPassAt,
+    lastPassShas: passed ? (shas?.app && shas?.holdout ? shas : null) : lastPassShas,
+  }, stateDir);
+}
+
+// True when the last full run that passed tested exactly these commits of the app and the holdout: running it again
+// would only repeat it
+export function fullRunPassedOn(appName, shas, { stateDir = DEFAULT_STATE_DIR } = {}) {
+  const last = readRegressCount(appName, { stateDir }).lastPassShas;
+  return !!(last && shas?.app && shas?.holdout && last.app === shas.app && last.holdout === shas.holdout);
 }
 
 // True when regressAfterMerge is on and some merges have not been covered by a full run yet
