@@ -124,6 +124,8 @@ blindforge preview my-app <PR>    # run a PR in a container at http://127.0.0.1:
 
 ### Reviewing a spec
 
+Before the PR opens, a second agent checks the draft against every existing spec and the code (`prompts/spec-check.md`): anything it names or relies on that a newer spec renamed, moved, removed or changed is fixed in the draft and cited, or added to its open questions. What it found is listed in the PR under "Consistency check against the existing specs". A contradiction that slips through is found only when the build's tests fail and the judge traces them to the spec, which stops the build as a draft until a corrected spec is merged and the build resumed. `specCheck: false` skips the check.
+
 Leave comments on the spec PR (inline comments, review comments or plain comments) and run `blindforge spec` again. blindforge applies the comments, pushes to the same PR, and replies with what it changed.
 
 ### Acceptance criteria checked by gates
