@@ -1381,6 +1381,15 @@ function openSpecList(app, workspace, merged) {
   return unimplementedSpecs({ specs: appSpecs(workspace), openIssues: open.filter((n) => String(n) !== String(merged)) });
 }
 
+// For a build's judge and test writer: the specs of other open issues (merged, not built into this branch), read once
+// per run. This issue's own spec is never among them
+function othersUnimplemented(ctx) {
+  if (ctx.othersUnimplemented === undefined) {
+    try { ctx.othersUnimplemented = openSpecList(ctx.app, ctx.workspace, ctx.issue); } catch { ctx.othersUnimplemented = []; }
+  }
+  return ctx.othersUnimplemented;
+}
+
 // Tests a merged regress triage fix changed to the behaviour of a spec that isn't implemented yet (its finding or
 // cause cites the spec): recorded in the test-owners ledger as that spec's issue's, so regression runs skip them until
 // it merges, and its build scores them. Only IDs the ledger doesn't have yet. Best effort: one gh call
@@ -2157,7 +2166,12 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
     log(`judge: ${escalated.map((e) => `${e.id} (${e.times}×)`).join(", ")} already judged as implementation and still failing. Asking it to re-examine the test's procedure first`);
   }
   log(`judge: ${ids.join(", ")} ${why}. Asking the judge whether the test, the implementation or the spec is wrong`);
+  // Specs of other open issues are merged but not built into this branch. With builds side by side, the judge took
+  // them as in effect and "fixed" this issue's tests to their behaviour, which this branch can't have (seen: four
+  // tests rewritten to another open issue's delete rule, failing again on the next attempt). Same note as the regress triage
+  const unimplemented = othersUnimplemented(ctx);
   const { dir, verdict } = askJudge(ctx, ids, {
+    regressNote: unimplementedNote(unimplemented),
     reportDir, dirName: judgeCallNames(ctx.issue, n).dir, specFile: ctx.target.file,
     history: history.map((h) => `- attempt ${h.attempt}: ${h.gates ? `failed ${h.ids.join(", ") || "(none)"}` : "gates failed"}`).join("\n"),
     // When the gates broke after these tests failed, show the judge the latest gates log too
@@ -2187,7 +2201,7 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
 
   // Test findings are spec-grounded on their own, so apply them even when the run stops for a spec problem
   if (specs.length > 0) {
-    if (tests.length > 0) fixTestsFromJudge(ctx, tests, dir, n, { causes: testCauses(tests) });
+    if (tests.length > 0) fixTestsFromJudge(ctx, tests, dir, n, { causes: testCauses(tests), extraNote: unimplementedWriterNote(othersUnimplemented(ctx)) });
     return { stop: true, code: proposeSpecChange(ctx, specs, dir) };
   }
   // Before stopping for a human: an unsure test that passes on the base branch was broken by this change
@@ -2212,7 +2226,7 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
     log(`judge: waiting for a human: ${url}`);
     return { stop: true, code: 1 };
   }
-  const fix = tests.length > 0 ? fixTestsFromJudge(ctx, tests, dir, n, { causes: testCauses(tests) }) : { ok: false, swept: [] };
+  const fix = tests.length > 0 ? fixTestsFromJudge(ctx, tests, dir, n, { causes: testCauses(tests), extraNote: unimplementedWriterNote(othersUnimplemented(ctx)) }) : { ok: false, swept: [] };
   const rescore = fix.ok;
   // The hints go to the implementer on every later attempt while their IDs fail, and across `resume`
   if (impls.length > 0 && ctx.hintLedger) {
