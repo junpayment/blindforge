@@ -275,6 +275,9 @@ test("renderStats prints every KPI; parseArgs; statsMain reads a state dir and p
   assert.throws(() => parseArgs([], now), /usage/);
   assert.throws(() => parseArgs(["a", "--since", "someday"], now), /not a date/);
   assert.throws(() => parseArgs(["a", "--bogus"], now), /unknown option/);
+  assert.equal(parseArgs(["a"], now).gh, false);
+  assert.equal(parseArgs(["a", "--slo"], now).gh, true);
+  assert.equal(parseArgs(["a", "--slo", "--no-gh"], now).gh, false);
 
   const dir = mkdtempSync(join(tmpdir(), "stats-test-"));
   try {
@@ -654,7 +657,9 @@ test("statsMain: section 9 from the app config's slo; --slo prints only it, --sl
   try {
     ALL.forEach((r, i) => writeFileSync(join(dir, `r${i}.json`), JSON.stringify(r)));
     let printed = "";
-    const run = (args, loadApp) => statsMain("/nonexistent", [...args, "--state-dir", dir], { now: NOW, out: (s) => (printed = s), loadApp });
+    const asked = [];
+    const ghInfo = (repo) => (asked.push(repo), new Map());
+    const run = (args, loadApp) => statsMain("/nonexistent", [...args, "--state-dir", dir], { now: NOW, out: (s) => (printed = s), loadApp, ghInfo });
 
     // No --since / --until: the SLO window is slo.window back from now (here all of the history)
     assert.equal(run(["sample-app"], app({ window: "3d", ...bad })), 0);
@@ -672,6 +677,12 @@ test("statsMain: section 9 from the app config's slo; --slo prints only it, --sl
     assert.doesNotMatch(printed, /^1\. /m);
     assert.equal(run(["sample-app", "--slo", "--check"], app(bad)), 1);
     assert.equal(run(["sample-app", "--slo", "--check"], app(ok)), 0);
+    // --slo asks gh for the close times by default; --no-gh keeps it offline; the plain numbers stay offline
+    asked.length = 0;
+    run(["sample-app", "--slo"], app(ok));
+    run(["sample-app", "--slo", "--no-gh"], app(ok));
+    run(["sample-app"], app(ok));
+    assert.deepEqual(asked, ["example/app"]);
 
     // --json includes slo; no config, no slo; a bad config or --slo without one is an error
     run(["sample-app", "--json"], app(ok));

@@ -579,12 +579,15 @@ export function parseTime(v, now, flag) {
 
 export function parseArgs(args, now = Date.now()) {
   // windowGiven: --since or --until was given (the SLOs then use the same window instead of their own)
-  const opts = { app: null, since: now - 7 * DAY, until: null, compare: null, json: false, gh: false, stateDir: null, slo: false, check: false, windowGiven: false };
+  // gh: null until decided. --slo turns it on unless --no-gh: without the close times, issues merged by hand look like
+  // people still waiting, and the human-wait and lead-time SLOs come out far worse than they are
+  const opts = { app: null, since: now - 7 * DAY, until: null, compare: null, json: false, gh: null, stateDir: null, slo: false, check: false, windowGiven: false };
   const valued = ["--since", "--until", "--compare", "--state-dir"];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") opts.json = true;
     else if (a === "--gh") opts.gh = true;
+    else if (a === "--no-gh") opts.gh = false;
     else if (a === "--slo") opts.slo = true;
     else if (a === "--check") opts.check = true;
     else if (valued.includes(a)) {
@@ -600,10 +603,11 @@ export function parseArgs(args, now = Date.now()) {
     else if (!opts.app) opts.app = a;
     else throw new Error(`unexpected argument: ${a}`);
   }
-  if (!opts.app) throw new Error("usage: blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--json] [--gh] [--state-dir <dir>]");
+  if (!opts.app) throw new Error("usage: blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--json] [--gh|--no-gh] [--state-dir <dir>]");
   if (opts.until !== null && opts.until < opts.since) throw new Error("--until is before --since");
   if (opts.check && !opts.slo) throw new Error("--check works only with --slo");
   if (opts.slo && opts.compare !== null) throw new Error("--slo doesn't work with --compare");
+  opts.gh ??= opts.slo;
   return opts;
 }
 
@@ -729,11 +733,11 @@ export function renderCompare(c) {
 const issueNumbers = (raw, app) =>
   [...new Set(raw.filter((r) => r.app === app && ISSUE_COMMANDS.has(r.command) && /^\d+$/.test(String(r.target))).map((r) => String(r.target)))];
 
-// CLI: blindforge stats <app> [--since <time>] [--until <time>] [--compare <time|commit>] [--slo [--check]] [--json] [--gh] [--state-dir <dir>]
+// CLI: blindforge stats <app> [--since <time>] [--until <time>] [--compare <time|commit>] [--slo [--check]] [--json] [--gh|--no-gh] [--state-dir <dir>]
 //   git: runs git in the blindforge checkout (for --compare <commit>); injectable for tests
 //   The SLOs (the app config's slo) are measured over their own window (slo.window back from now) unless --since or
 //   --until is given. --slo prints only them; --slo --check returns 1 when one is violated
-export function statsMain(root, args, { loadApp, now = Date.now(), out = console.log, git = gitIn(root) } = {}) {
+export function statsMain(root, args, { loadApp, now = Date.now(), out = console.log, git = gitIn(root), ghInfo = ghIssueInfo } = {}) {
   const opts = parseArgs(args, now);
   const raw = readRuns(opts.stateDir ?? join(root, "state"));
   // Without an app config (stats of a state dir only) there are no SLOs; --gh needs the config's repo
@@ -747,7 +751,7 @@ export function statsMain(root, args, { loadApp, now = Date.now(), out = console
   }
   const slo = parseSlo(cfg?.slo, `apps/${opts.app}.yaml slo`);
   if (opts.slo && !slo) throw new Error(`no slo in apps/${opts.app}.yaml (see "SLOs" in the README)`);
-  const issueInfo = opts.gh ? ghIssueInfo(cfg.repo, issueNumbers(raw, opts.app)) : new Map();
+  const issueInfo = opts.gh ? ghInfo(cfg.repo, issueNumbers(raw, opts.app)) : new Map();
   const sloResult = slo && opts.compare === null
     ? computeSlo(raw, slo, opts.windowGiven
       ? { app: opts.app, since: opts.since, until: opts.until ?? now, now, issueInfo }
