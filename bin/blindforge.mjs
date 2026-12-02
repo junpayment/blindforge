@@ -67,8 +67,8 @@ import { summarize as summarizeProgress } from "./holdout-progress.mjs";
 import { exclusionLine, runExclusion } from "./run-exclusion.mjs";
 import { BASE_RUNS, baseOutcomes, decideUnsure, failureMessage } from "./unsure-base.mjs";
 import {
-  changedTestIds, excludedByOwners, knownRegressions, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners,
-  recordRegressionOwners, restoreTests, skipLines,
+  changedTestIds, excludedByOwners, HELPER_CALLERS_WARN, helperCallerIds, knownRegressions, ownedBy, parseUpdatedTests, protectedNote,
+  pruneOwners, readOwners, recordOwners, recordRegressionOwners, restoreTests, skipLines,
   splitExcluded, UPDATED_TESTS_FILE,
 } from "./test-owners.mjs";
 import { isSpecFile, mergeIds, nextSpecNumber, otherSpecPrs, specBranch, specTextIds, takenByOpenPrs } from "./open-spec-prs.mjs";
@@ -1436,11 +1436,34 @@ function gitShow(dir, spec) {
   return res.status === 0 ? res.stdout : null;
 }
 
-// IDs whose test code differs between ref and HEAD in the holdout clone (files under tests/)
-function holdoutChangedIds(dir, ref) {
+const TEST_SOURCE = /\.(?:[cm]?[jt]sx?)$/;
+
+// IDs whose test code differs between ref and HEAD in the holdout clone (files under tests/), plus the tests that call
+// a helper the change touched (a helper between two tests, or in a shared file such as tests/helpers/): those expect the
+// new helper's behaviour too. Callers another open issue owns keep their owner
+function holdoutChangedIds(ctx, ref) {
+  const dir = ctx.holdout;
   const show = (spec) => gitShow(dir, spec) ?? "";
   const files = sh("git", ["-C", dir, "diff", "--name-only", "--no-renames", ref, "HEAD", "--", "tests"]).split("\n").filter(Boolean);
-  return [...new Set(files.flatMap((f) => changedTestIds(show(`${ref}:${f}`), show(`HEAD:${f}`))))];
+  const changes = files.filter((f) => TEST_SOURCE.test(f)).map((f) => ({ file: f, before: show(`${ref}:${f}`), after: show(`HEAD:${f}`) }));
+  const direct = new Set(changes.flatMap((c) => changedTestIds(c.before, c.after)));
+  try {
+    const all = sh("git", ["-C", dir, "ls-tree", "-r", "--name-only", "HEAD", "--", "tests"]).split("\n").filter((f) => TEST_SOURCE.test(f));
+    const { helpers, ids } = helperCallerIds(changes, all.map((f) => ({ file: f, source: show(`HEAD:${f}`) })));
+    if (helpers.length) {
+      const excluded = ownedExclusions(ctx);
+      const kept = ids.filter((id) => !excluded.has(id));
+      const who = typeof ctx.issue === "number" ? `#${ctx.issue}` : String(ctx.issue);
+      log(`test owners: helper(s) changed: ${helpers.join(", ")} → ${kept.length} calling test(s) attributed to ${who}`);
+      if (kept.length > HELPER_CALLERS_WARN) log(`test owners: ⚠️ ${kept.length} tests call the changed helper(s); attributing them all, but other builds won't score them until ${who} merges`);
+      const taken = ids.filter((id) => excluded.has(id) && !direct.has(id));
+      if (taken.length) log(`test owners: ${taken.join(", ")} also call them but are being changed for another open issue; leaving them with it`);
+      for (const id of kept) direct.add(id);
+    }
+  } catch (e) {
+    log(`test owners: could not look for the callers of changed helpers (${e.message.split("\n")[0]}). Carrying on`);
+  }
+  return [...direct];
 }
 
 // Before a holdout PR is opened: put the tests another open issue changed back to the base branch's version, so this
@@ -1926,7 +1949,7 @@ function mergeHoldoutBranch(ctx, wctx, title, body, { extraIds = [] } = {}) {
     log("holdout: nothing left to merge");
     return null;
   }
-  const changed = holdoutChangedIds(ctx.holdout, ref);
+  const changed = holdoutChangedIds(ctx, ref);
   const url = openPr(wctx, { draft: false, force: true, repo: ctx.app.holdoutRepo, title, body });
   landHoldoutPr(ctx, wctx, url);
   log(`Merged the holdout: ${url}`);
@@ -2655,10 +2678,10 @@ async function holdout(appName, issue) {
     // Other tests may have been merged into the holdout meanwhile; bring them in (a conflict goes to the AI)
     syncHoldout(ctx, ctx);
     guardOwnedTests(ctx);
-    // Tests of other specs the writer updated because this spec changes behaviour they depend on (also through a
-    // shared helper, which the diff attributes to no ID): recorded as this issue's, so the build scores them
+    // Tests of other specs the writer updated because this spec changes behaviour they depend on (also through
+    // shared code the diff can't follow to its callers): recorded as this issue's, so the build scores them
     const updated = takeUpdatedTests(ctx, { ownIds: target.ids });
-    const changed = [...new Set([...holdoutChangedIds(ctx.holdout, `origin/${app.baseBranch}`), ...updated])];
+    const changed = [...new Set([...holdoutChangedIds(ctx, `origin/${app.baseBranch}`), ...updated])];
     const url = openPr(ctx, {
       draft: false,
       force: true,

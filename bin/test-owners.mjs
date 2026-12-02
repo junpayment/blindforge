@@ -12,9 +12,11 @@
 //     put back to the base branch's version before the holdout PR is opened
 // Once X's issue is closed (merged), its entries no longer exclude anything and are pruned.
 //
-// IDs come from the test titles ("<ID> description"): a test's block runs from its `test(` call to the next one.
-// Limitation: a change outside every test block (imports and helpers above the first test, or a shared helper file)
-// is attributed to no ID, so it is neither recorded nor protected.
+// IDs come from the test titles ("<ID> description"): a test runs from its `test(` call to the next top-level statement
+// (another test, a hook, a helper declared between two tests). A change to a named helper (a top-level function or
+// arrow function in a spec file, or in a shared file under tests/ such as tests/helpers/) is attributed to every test
+// that calls it, directly or through other helpers (helperCallerIds). Other changes outside every test (imports,
+// constants, hooks) are attributed to no ID.
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -35,17 +37,76 @@ export function testBlocks(source) {
   return { prefix, blocks };
 }
 
+// ---- Top-level statements: tests, helpers and the rest ----
+// Heuristic, line based: a top-level statement starts at a line with no indentation that begins with one of these words.
+// Anything else at column 0 (closing braces, comments, template-literal lines) continues the statement before it
+const TOP_START = /^(?:export|import|test|describe|const|let|var|function|async|class|type|interface|enum|declare)\b/;
+// A named helper: `function name(`, `async function name(`, `const name = (…) =>`, `const name = async (`,
+// `const name = function`, `const name = x =>`, each optionally exported
+const HELPER_DECL = new RegExp([
+  "^(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?function\\s*\\*?\\s*([A-Za-z_$][\\w$]*)\\s*[(<]",
+  "^(?:export\\s+)?(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=]+)?=\\s*(?:async\\b\\s*)?(?:function\\b|\\(|<|[A-Za-z_$][\\w$]*\\s*=>)",
+].join("|"));
+
+// text split at the top-level statement starts (lossless; the first piece starts at 0 whatever it is)
+function splitTop(text) {
+  const out = [];
+  let start = 0;
+  let at = 0;
+  for (const line of text.split(/(?<=\n)/)) {
+    if (at > 0 && TOP_START.test(line)) {
+      out.push(text.slice(start, at));
+      start = at;
+    }
+    at += line.length;
+  }
+  if (at > start || !out.length) out.push(text.slice(start));
+  return out;
+}
+
+const helperOf = (segment) => {
+  const m = segment.match(HELPER_DECL);
+  return m ? { name: m[1] ?? m[2], exported: /^export\b/.test(segment), text: segment } : null;
+};
+
+// A test file split into its parts: tests [{ id, body, tail }] (body: the test itself; tail: the top-level statements
+// after it, up to the next test), helpers [{ name, exported, text }] (named top-level functions, above the first test
+// or between tests) and other (top-level statements that are neither: imports, constants, hooks, describe blocks)
+export function fileParts(source) {
+  const { prefix, blocks } = testBlocks(source);
+  const tests = [];
+  const helpers = [];
+  const other = [];
+  const take = (segments) => {
+    for (const seg of segments) {
+      const h = helperOf(seg);
+      if (h) helpers.push(h);
+      else if (seg) other.push(seg);
+    }
+  };
+  take(splitTop(prefix));
+  for (const b of blocks) {
+    const [body, ...rest] = splitTop(b.text);
+    tests.push({ id: b.id, body, tail: rest.join("") });
+    take(rest);
+  }
+  return { tests, helpers, other };
+}
+
 const textsById = (blocks) => {
   const m = new Map();
   for (const b of blocks) m.set(b.id, [...(m.get(b.id) ?? []), b.text]);
   return m;
 };
 
+const bodiesById = (source) => textsById(fileParts(source).tests.map((t) => ({ id: t.id, text: t.body })));
+
 // IDs whose test code differs between two versions of a file (added, removed or edited), sorted.
-// Changes in the prefix (imports, helpers above the first test) count for no ID
+// Changes outside every test (imports, hooks, helpers above the first test or between tests) count for no ID here:
+// changed helpers are attributed to their callers by helperCallerIds
 export function changedTestIds(oldSource, newSource) {
-  const before = textsById(testBlocks(oldSource).blocks);
-  const after = textsById(testBlocks(newSource).blocks);
+  const before = bodiesById(oldSource);
+  const after = bodiesById(newSource);
   const out = new Set();
   for (const id of new Set([...before.keys(), ...after.keys()])) {
     const a = before.get(id) ?? [];
@@ -58,11 +119,13 @@ export function changedTestIds(oldSource, newSource) {
 // Put the blocks of these IDs in newSource back to how they are in oldSource. An ID whose test was added or removed,
 // or that has a different number of blocks, can't be put back block by block and is listed in unrestorable.
 // Returns { text, restored, unrestorable }
+// Only the tests themselves are put back: helpers and hooks between tests keep the new version
 export function restoreTests(oldSource, newSource, ids) {
   const want = new Set(ids);
-  const before = textsById(testBlocks(oldSource).blocks);
-  const { prefix, blocks } = testBlocks(newSource);
-  const after = textsById(blocks);
+  const before = bodiesById(oldSource);
+  const { prefix } = testBlocks(newSource);
+  const blocks = fileParts(newSource).tests;
+  const after = textsById(blocks.map((t) => ({ id: t.id, text: t.body })));
   const restored = new Set();
   const unrestorable = new Set();
   for (const id of changedTestIds(oldSource, newSource)) {
@@ -74,12 +137,97 @@ export function restoreTests(oldSource, newSource, ids) {
   }
   const used = new Map();
   const text = prefix + blocks.map((blk) => {
-    if (!restored.has(blk.id)) return blk.text;
+    if (!restored.has(blk.id)) return blk.body + blk.tail;
     const i = used.get(blk.id) ?? 0;
     used.set(blk.id, i + 1);
-    return before.get(blk.id)[i];
+    return before.get(blk.id)[i] + blk.tail;
   }).join("");
   return { text, restored: [...restored].sort(byId), unrestorable: [...unrestorable].sort(byId) };
+}
+
+// ---- Tests that call a changed helper ----
+
+// Above this many calling tests, blindforge logs a warning (it still attributes them all)
+export const HELPER_CALLERS_WARN = 300;
+
+const helperTexts = (source) => {
+  const m = new Map();
+  for (const h of fileParts(source).helpers) m.set(h.name, { exported: m.get(h.name)?.exported || h.exported, texts: [...(m.get(h.name)?.texts ?? []), h.text] });
+  return m;
+};
+
+// Named helpers whose code differs between two versions of a file (added, removed or edited):
+// [{ name, exported }], sorted by name
+export function changedHelpers(oldSource, newSource) {
+  const before = helperTexts(oldSource);
+  const after = helperTexts(newSource);
+  const out = [];
+  for (const name of new Set([...before.keys(), ...after.keys()])) {
+    const a = before.get(name)?.texts ?? [];
+    const b = after.get(name)?.texts ?? [];
+    if (a.length !== b.length || a.some((t, i) => t !== b[i])) {
+      out.push({ name, exported: Boolean(before.get(name)?.exported || after.get(name)?.exported) });
+    }
+  }
+  return out.sort((x, y) => x.name.localeCompare(y.name));
+}
+
+const escapeRe = (s) => s.replace(/[$]/g, "\\$");
+// A call of one of these names: `name(` or `name<T>(`, not a method (`x.name(`) or the declaration (`function name(`)
+const callsRe = (names) => new RegExp(`(?<![\\w$.])(?<!function\\s*\\*?\\s*)(?:${[...names].map(escapeRe).join("|")})\\s*(?:<[^()]*>)?\\(`);
+
+// The IDs of the tests that call a helper the change touched, directly or through other helpers.
+// changes: [{ file, before, after }] (the files under tests/ the change touched; "" for a missing side).
+// files: [{ file, source }] (every test and helper file under tests/ after the change).
+// A helper declared in a file with tests and not exported is that file's own: only that file's tests are searched.
+// Any other (exported, or in a file without tests such as tests/helpers/*) is searched for in every file, by name.
+// A hook or other top-level statement that calls one (a beforeEach) attributes every test of its file.
+// Returns { helpers: [names changed], ids: [sorted IDs] }
+export function helperCallerIds(changes, files) {
+  const parts = new Map((files ?? []).map((f) => [f.file, fileParts(f.source)]));
+  const hasTests = (file, p) => (p ?? parts.get(file))?.tests.length > 0;
+  // name -> null (visible everywhere) or Set of files it's visible in
+  const affected = new Map();
+  const add = (name, file, local) => {
+    if (!local) { affected.set(name, null); return true; }
+    const cur = affected.get(name);
+    if (cur === null || cur?.has(file)) return false;
+    affected.set(name, new Set([...(cur ?? []), file]));
+    return true;
+  };
+  const names = new Set();
+  for (const { file, before, after } of changes ?? []) {
+    const local = fileParts(after || before).tests.length > 0 || fileParts(before).tests.length > 0;
+    for (const h of changedHelpers(before ?? "", after ?? "")) {
+      names.add(h.name);
+      add(h.name, file, local && !h.exported);
+    }
+  }
+  if (!names.size) return { helpers: [], ids: [] };
+  const visibleIn = (file) => [...affected].filter(([, where]) => where === null || where.has(file)).map(([n]) => n);
+  // Helpers that call an affected helper are affected too (until nothing changes; bounded for safety)
+  for (let round = 0; round < 10; round++) {
+    let grew = false;
+    for (const [file, p] of parts) {
+      const visible = visibleIn(file);
+      if (!visible.length) continue;
+      const re = callsRe(visible);
+      for (const h of p.helpers) {
+        if (!re.test(h.text)) continue;
+        if (add(h.name, file, hasTests(file, p) && !h.exported)) grew = true;
+      }
+    }
+    if (!grew) break;
+  }
+  const ids = new Set();
+  for (const [file, p] of parts) {
+    const visible = visibleIn(file);
+    if (!visible.length) continue;
+    const re = callsRe(visible);
+    const all = p.other.some((o) => re.test(o));
+    for (const t of p.tests) if (all || re.test(t.body)) ids.add(t.id);
+  }
+  return { helpers: [...names].sort(), ids: [...ids].sort(byId) };
 }
 
 // ---- The ledger: state/<app>.test-owners.json ----
@@ -179,8 +327,9 @@ export function protectedNote(excluded) {
 }
 
 // ---- The writer's list of tests of other specs it updated ----
-// The test writer can't always tell blindforge through the diff which tests it changed: a change to a shared helper is
-// attributed to no ID. So it lists every test of another spec it updated (its sweep for tests that depend on behaviour
+// The test writer can't always tell blindforge through the diff which tests it changed: a changed helper is followed to
+// the tests that call it (helperCallerIds), but a changed constant, fixture or page object is attributed to no ID, and
+// a test can depend on old behaviour without sharing any code. So it lists every test of another spec it updated (its sweep for tests that depend on behaviour
 // the spec removes, hides, renames, moves or recounts) in this file at the root of the holdout clone. The file is never
 // committed (only tests/ and scenarios/ are). Its IDs are recorded as the issue's, so the build scores them
 

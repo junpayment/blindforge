@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  changedTestIds, excludedByOwners, knownRegressions, mergeRegressionOwners, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners,
+  changedHelpers, changedTestIds, excludedByOwners, fileParts, helperCallerIds, knownRegressions, mergeRegressionOwners, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners,
   recordOwners, recordRegressionOwners, regressionIds, restoreTests, skipLines, splitExcluded, testBlocks,
 } from "../bin/test-owners.mjs";
 
@@ -40,6 +40,117 @@ test("changedTestIds attributes a change above the first test to no ID (the docu
   const helper = old.replace("import {", "const helper = () => 1;\nimport {");
   assert.deepEqual(changedTestIds(old, helper), []);
   assert.deepEqual(changedTestIds("export const a = 1;\n", "export const a = 2;\n"), []);
+});
+
+// A spec file with helpers above the first test and between tests
+const spec = [
+  'import { test, expect } from "@playwright/test";',
+  'import { login } from "./helpers/auth";',
+  "",
+  "async function openList(page) {",
+  "  await page.goto('/list');",
+  "}",
+  "",
+  'test("L1 shows the list", async ({ page }) => {',
+  "  await openList(page);",
+  "  await expect(page.getByRole('list')).toBeVisible();",
+  "});",
+  "",
+  "// Cards start expanded",
+  "const expandCard = async (page, n) => {",
+  "  await page.getByRole('button', { name: `Card ${n}` }).click();",
+  "};",
+  "",
+  "function openFirstCard(page) {",
+  "  return openList(page).then(() => expandCard(page, 1));",
+  "}",
+  "",
+  'test("L2 opens a card", async ({ page }) => {',
+  "  await expandCard(page, 2);",
+  "  const html = `",
+  "<div>not a statement</div>",
+  "`;",
+  "});",
+  "",
+  'test("L3 opens the first card", async ({ page }) => {',
+  "  await openFirstCard(page);",
+  "});",
+  "",
+  'test("L4 logs in", async ({ page }) => {',
+  "  await login(page);",
+  "  await page.expandCard(3);",
+  "});",
+  "",
+].join("\n");
+
+test("fileParts splits tests from the helpers and hooks around them", () => {
+  const p = fileParts(spec);
+  assert.deepEqual(p.tests.map((t) => t.id), ["L1", "L2", "L3", "L4"]);
+  assert.deepEqual(p.helpers.map((h) => h.name), ["openList", "expandCard", "openFirstCard"]);
+  assert.match(p.tests[0].body, /^test\("L1[\s\S]*\}\);\n\n\/\/ Cards start expanded\n$/);
+  assert.match(p.tests[1].body, /not a statement/, "a template literal line at column 0 stays in its test");
+  assert.equal(p.tests[3].tail, "");
+  assert.match(p.other.join(""), /^import/);
+  const exported = fileParts("export async function signIn(page) {}\nexport const go = (p) => p;\nexport const N = 3;\n").helpers;
+  assert.deepEqual(exported.map((h) => [h.name, h.exported]), [["signIn", true], ["go", true]]);
+});
+
+test("changedTestIds no longer gives a helper between two tests to the test above it", () => {
+  const changed = spec.replace("`Card ${n}`", "`Card ${n} header`");
+  assert.deepEqual(changedTestIds(spec, changed), []);
+  assert.deepEqual(changedHelpers(spec, changed), [{ name: "expandCard", exported: false }]);
+  assert.deepEqual(changedTestIds(spec, spec.replace("toBeVisible()", "toBeHidden()")), ["L1"]);
+  assert.deepEqual(changedHelpers(spec, spec.replace("toBeVisible()", "toBeHidden()")), []);
+});
+
+test("helperCallerIds attributes a changed helper to the tests that call it, directly or through another helper", () => {
+  const changed = spec.replace("`Card ${n}`", "`Card ${n} header`");
+  const other = 'test("M1 elsewhere", async ({ page }) => {\n  await expandCard(page, 1);\n});\n';
+  const r = helperCallerIds([{ file: "tests/list.spec.ts", before: spec, after: changed }],
+    [{ file: "tests/list.spec.ts", source: changed }, { file: "tests/other.spec.ts", source: other }]);
+  // L2 calls it, L3 through openFirstCard; L4's page.expandCard( is a method; a local helper isn't looked for in other files
+  assert.deepEqual(r, { helpers: ["expandCard"], ids: ["L2", "L3"] });
+  // openList is called by L1 and, through openFirstCard, by L3
+  const r2 = helperCallerIds([{ file: "tests/list.spec.ts", before: spec, after: spec.replace("'/list'", "'/lists'") }],
+    [{ file: "tests/list.spec.ts", source: spec.replace("'/list'", "'/lists'") }]);
+  assert.deepEqual(r2, { helpers: ["openList"], ids: ["L1", "L3"] });
+  assert.deepEqual(helperCallerIds([{ file: "tests/list.spec.ts", before: spec, after: spec }], [{ file: "tests/list.spec.ts", source: spec }]),
+    { helpers: [], ids: [] });
+  assert.deepEqual(helperCallerIds([], []), { helpers: [], ids: [] });
+});
+
+test("helperCallerIds follows a shared helper file into every spec, and a hook that calls it into all its file's tests", () => {
+  const before = "export async function login(page) {\n  await page.goto('/login');\n}\n\nexport function loginAs(page, who) {\n  return login(page);\n}\n";
+  const after = before.replace("'/login'", "'/sign-in'");
+  const hooked = [
+    'import { test } from "@playwright/test";',
+    'import { loginAs } from "./helpers/auth";',
+    "",
+    "test.beforeEach(async ({ page }) => {",
+    "  await loginAs(page, 'admin');",
+    "});",
+    "",
+    'test("H1 a", async () => {});',
+    'test("H2 b", async () => {});',
+    "",
+  ].join("\n");
+  const r = helperCallerIds([{ file: "tests/helpers/auth.ts", before, after }], [
+    { file: "tests/helpers/auth.ts", source: after },
+    { file: "tests/list.spec.ts", source: spec },
+    { file: "tests/admin.spec.ts", source: hooked },
+  ]);
+  assert.deepEqual(r, { helpers: ["login"], ids: ["H1", "H2", "L4"] });
+  // A removed helper still counts as changed
+  assert.deepEqual(changedHelpers(before, ""), [{ name: "login", exported: true }, { name: "loginAs", exported: true }]);
+});
+
+test("restoreTests puts back only the test, not a helper changed after it", () => {
+  const changed = spec.replace("toBeVisible()", "toBeHidden()").replace("`Card ${n}`", "`Card ${n} header`");
+  const r = restoreTests(spec, changed, ["L1"]);
+  assert.deepEqual(r.restored, ["L1"]);
+  assert.match(r.text, /toBeVisible\(\)/);
+  assert.match(r.text, /Card \$\{n\} header/);
+  assert.deepEqual(changedTestIds(spec, r.text), []);
 });
 
 test("restoreTests puts protected blocks back and keeps the other changes", () => {
