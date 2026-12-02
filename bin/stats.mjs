@@ -130,7 +130,10 @@ export function parseRun(raw) {
     const m = firstLine(e.msg);
     let x;
 
-    const p = phaseOf(m);
+    // A hidden-test run inside a regression run (after a merge, at the end of a queue) is regression, not the scoring of
+    // an attempt: counting it as "holdout" put 20-90 minute full runs into the holdout phase and its SLO
+    let p = phaseOf(m);
+    if (p === "holdout" && run.regress.at(-1)?.end === null) p = "regress";
     if (p) {
       close(at);
       phase = { phase: p, start: at, end: null };
