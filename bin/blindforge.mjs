@@ -49,6 +49,7 @@ import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
 import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { mergeHoldoutPr, syncHoldoutBranch } from "./holdout-merge.mjs";
+import { checkScript, ensureHoldoutChecks, holdoutCheckCommands, staticChecksFindings, unionImports } from "./holdout-checks.mjs";
 import { acceptanceIds, guessSpec, withSpecLine } from "./flaky-spec.mjs";
 import {
   describeFailure, failedTwice, flakyItem, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
@@ -987,6 +988,71 @@ function lintHoldout(ctx) {
   return { ok: res.status === 0, output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim() };
 }
 
+// The holdout's static checks (bin/holdout-checks.mjs): `holdoutChecks`, else tsc when it has a tsconfig.json and its
+// lint script. Run in the test writer's container with the same npm cache as lintHoldout
+function holdoutChecks(ctx) {
+  let pkg = null;
+  try { pkg = JSON.parse(readFileSync(join(ctx.holdout, "package.json"), "utf8")); } catch { /* none or unreadable */ }
+  return holdoutCheckCommands(ctx.app.holdoutChecks, { hasTsconfig: existsSync(join(ctx.holdout, "tsconfig.json")), pkg });
+}
+
+function runHoldoutChecks(ctx, commands) {
+  const res = compose(
+    { ...ctx, workspace: ctx.holdout },
+    ["--profile", "holdout-writer", "run", "--rm", "holdout-writer", "sh", "-c", checkScript(commands)],
+    { capture: true, timeoutMin: minutes(ctx, "holdoutWriter"), watch: true },
+  );
+  return { ok: res.status === 0, output: `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim() };
+}
+
+// After the put-back (guardOwnedTests): bring back the base's imports and one-line header declarations that the touched
+// files still use (a restored test may use a name the branch's change stopped importing). Commits; true if anything changed
+function restorePutBackImports(ctx, files) {
+  const dir = ctx.holdout;
+  const ref = `origin/${ctx.app.baseBranch}`;
+  const fixed = [];
+  for (const f of files) {
+    const before = gitShow(dir, `${ref}:${f}`);
+    if (before === null || !existsSync(join(dir, f))) continue;
+    const r = unionImports(before, readFileSync(join(dir, f), "utf8"));
+    if (!r.changed) continue;
+    writeFileSync(join(dir, f), r.text);
+    fixed.push(`${f} (${r.added.join(", ")})`);
+  }
+  if (!fixed.length) return false;
+  sh("git", ["-C", dir, "add", "--", "tests"]);
+  sh("git", ["-C", dir, "commit", "-q", "-m", "holdout: import what the put-back tests still use"]);
+  log(`holdout: brought back imports the put-back tests use: ${fixed.join("; ")}`);
+  return true;
+}
+
+// Before a holdout PR is opened: the holdout's static checks must pass. After a put-back, names it left undeclared are
+// fixed from the base's imports first; then the test writer gets one round (the repair prompt with the errors).
+// put: what guardOwnedTests returned. Returns { ok }; when not ok, the caller doesn't merge
+function checkHoldoutBeforeMerge(ctx, wctx, put = { ids: [], files: [] }, label = "holdout") {
+  const commands = holdoutChecks(ctx);
+  if (!commands.length) return { ok: true };
+  const rctx = { ...wctx, reportDir: join(wctx.reportDir, "static-checks") };
+  return ensureHoldoutChecks({
+    run: () => runHoldoutChecks(ctx, commands),
+    fixImports: put.files.length ? () => restorePutBackImports(ctx, put.files) : null,
+    repair: (output) => {
+      mkdirSync(rctx.reportDir, { recursive: true });
+      writeFileSync(join(rctx.reportDir, "checks.log"), output);
+      runAgent(rctx, render("holdout-fix.md", { findings: staticChecksFindings(output), protectedNote: ownedNote(ctx) }), label, "holdout-writer");
+      if (!commitHoldout(ctx.holdout, `holdout: fix static checks (${typeof ctx.issue === "number" ? `issue #${ctx.issue}` : ctx.issue})`)) {
+        log(`${label}: the test writer changed nothing`);
+        return false;
+      }
+      // The writer was told to leave other issues' tests alone; if it didn't, put them back (and their imports) again
+      const again = guardOwnedTests(ctx);
+      if (again.files.length) restorePutBackImports(ctx, again.files);
+      return true;
+    },
+    log,
+  });
+}
+
 // `blindforge regress <app>`: every hidden test against the base branch, outside of any build.
 // Failures go into one issue on the app repo, listing only IDs and spec numbers (no test content).
 // With affected ({ file, ids } of the merged spec; regressAfterMerge: "affected"), it runs only that spec's tests,
@@ -1468,15 +1534,16 @@ function holdoutChangedIds(ctx, ref) {
 
 // Before a holdout PR is opened: put the tests another open issue changed back to the base branch's version, so this
 // change can't undo (or redo) that issue's change. The writer was told not to touch them; this catches it if it did.
-// Runs after the base branch is merged in. Returns the IDs put back
+// Runs after the base branch is merged in. Returns { ids: put back, files: the files it rewrote }
 function guardOwnedTests(ctx) {
   const excluded = ownedExclusions(ctx);
-  if (!excluded.size) return [];
+  if (!excluded.size) return { ids: [], files: [] };
   const dir = ctx.holdout;
   const ref = `origin/${ctx.app.baseBranch}`;
   const show = (spec) => gitShow(dir, spec);
   const files = sh("git", ["-C", dir, "diff", "--name-only", "--no-renames", ref, "HEAD", "--", "tests"]).split("\n").filter(Boolean);
   const restored = [];
+  const touched = [];
   for (const f of files) {
     const before = show(`${ref}:${f}`);
     const after = show(`HEAD:${f}`);
@@ -1488,12 +1555,13 @@ function guardOwnedTests(ctx) {
     if (!r.restored.length) continue;
     writeFileSync(join(dir, f), r.text);
     restored.push(...r.restored);
+    touched.push(f);
   }
-  if (!restored.length) return [];
+  if (!restored.length) return { ids: [], files: [] };
   sh("git", ["-C", dir, "add", "--", "tests"]);
   sh("git", ["-C", dir, "commit", "-q", "-m", `holdout: keep tests changed for other open issues as they are (${typeof ctx.issue === "number" ? `issue #${ctx.issue}` : ctx.issue})`]);
   log(`holdout: ⚠️ put back ${restored.join(", ")}: they are being changed for ${[...new Set(restored.map((id) => `#${excluded.get(id)}`))].join(", ")}, not this issue's to change`);
-  return restored;
+  return { ids: restored, files: touched };
 }
 
 // After a holdout PR of an issue merged: record the IDs it changed as that issue's
@@ -1941,11 +2009,22 @@ function landHoldoutPr(ctx, wctx, url) {
 // Push the holdout clone's current branch as a PR to the holdout repo and merge it
 // Tests another open issue changed are put back first (guardOwnedTests); if nothing is left, no PR (returns null).
 // The IDs the merged change touched are recorded as this issue's (noteOwners)
-function mergeHoldoutBranch(ctx, wctx, title, body, { extraIds = [] } = {}) {
+// The holdout's static checks must pass first (checkHoldoutBeforeMerge); if they don't, nothing is merged (returns null)
+// and the clone goes back to `start` (the commit before the change), so later runs don't use the unmerged tests
+function mergeHoldoutBranch(ctx, wctx, title, body, { extraIds = [], start = null } = {}) {
   syncHoldout(ctx, wctx);
-  guardOwnedTests(ctx);
+  const put = guardOwnedTests(ctx);
   const ref = `origin/${ctx.app.baseBranch}`;
-  if (spawnSync("git", ["-C", ctx.holdout, "diff", "--quiet", ref, "HEAD", "--", "tests", "scenarios"]).status === 0) {
+  const unchanged = () => spawnSync("git", ["-C", ctx.holdout, "diff", "--quiet", ref, "HEAD", "--", "tests", "scenarios"]).status === 0;
+  if (unchanged()) {
+    log("holdout: nothing left to merge");
+    return null;
+  }
+  if (!checkHoldoutBeforeMerge(ctx, wctx, put).ok) {
+    if (start) sh("git", ["-C", ctx.holdout, "reset", "-q", "--hard", start]);
+    return null;
+  }
+  if (unchanged()) {
     log("holdout: nothing left to merge");
     return null;
   }
@@ -2133,6 +2212,7 @@ function fixTestsFromJudge(ctx, items, dir, n = 1, {
   label = `issue #${ctx.issue}`, ref = `${ctx.app.repo}#${ctx.issue}`, causes = [], extraNote = "",
 } = {}) {
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch, ...(from ? [from] : [])]);
+  const start = sh("git", ["-C", ctx.holdout, "rev-parse", "HEAD"]).trim();
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(dir, "writer"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   const findings = items.map((x) => `- **${x.id}**: ${x.toWriter}`).join("\n");
@@ -2161,7 +2241,7 @@ function fixTestsFromJudge(ctx, items, dir, n = 1, {
     // The causes stay in the PR, so a cause that turns out to be an unimplemented spec can be traced (triageFixOwners)
     ...(causes.length ? ["", `Causes: ${causes.join("; ")}`] : []),
     ...(swept.length ? ["", `It also updated other tests outdated by the same cause: ${swept.join(", ")}.`] : []),
-  ].join("\n"), { extraIds: swept }) !== null;
+  ].join("\n"), { extraIds: swept, start }) !== null;
   return { ok: merged, swept: merged ? swept : [] };
 }
 
@@ -2171,6 +2251,7 @@ function repairTestRegression(ctx, ids, n = 1) {
   const review = baseRunReview(join(ctx.reportDir, "report.json"), ids);
   const { dir, repairBranch: branch } = judgeCallNames(ctx.issue, n);
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch]);
+  const start = sh("git", ["-C", ctx.holdout, "rev-parse", "HEAD"]).trim();
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(ctx.reportRoot, dir, "repair"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   const findings = [
@@ -2186,7 +2267,7 @@ function repairTestRegression(ctx, ids, n = 1) {
   }
   lintWriterChange(ctx, wctx, "judge");
   return mergeHoldoutBranch(ctx, wctx, `holdout: repair tests broken by the judge fix (${ctx.app.repo}#${ctx.issue})`,
-    `🤖 The previous test fix broke ${ids.join(", ")}, which passed before it. The test writer repaired them.`) !== null;
+    `🤖 The previous test fix broke ${ids.join(", ")}, which passed before it. The test writer repaired them.`, { start }) !== null;
 }
 
 // Spec findings: open a PR with the judge's corrected spec (a human merges it), and stop with the implementation as a draft
@@ -2237,6 +2318,7 @@ function proposeSpecChange(ctx, items, dir) {
 function updateTestsForSpecChange(ctx, diff) {
   const branch = `holdout/spec-update-issue-${ctx.issue}`;
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch]);
+  const start = sh("git", ["-C", ctx.holdout, "rev-parse", "HEAD"]).trim();
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(ctx.reportRoot, "spec-update"), branch };
   mkdirSync(wctx.reportDir, { recursive: true });
   log(`${ctx.target.file} changed since the implementation started. Updating its tests`);
@@ -2253,7 +2335,7 @@ function updateTestsForSpecChange(ctx, diff) {
   mergeHoldoutBranch(ctx, wctx, `holdout: follow the corrected ${ctx.target.file} (${ctx.app.repo}#${ctx.issue})`,
     `🤖 ${ctx.target.file} was corrected after its tests were written. The test writer updated the tests for the changed rows.` +
     `${updated.length ? ` It also updated tests of other specs that depend on behaviour the change affects: ${updated.join(", ")}.` : ""}\n\n\`\`\`diff\n${diff}\n\`\`\``,
-    { extraIds: updated });
+    { extraIds: updated, start });
 }
 
 // The base branch conflicts with the issue branch (on resume, or in a build whose base moved): the merge is in progress
@@ -2677,10 +2759,15 @@ async function holdout(appName, issue) {
     });
     // Other tests may have been merged into the holdout meanwhile; bring them in (a conflict goes to the AI)
     syncHoldout(ctx, ctx);
-    guardOwnedTests(ctx);
+    const put = guardOwnedTests(ctx);
     // Tests of other specs the writer updated because this spec changes behaviour they depend on (also through
     // shared code the diff can't follow to its callers): recorded as this issue's, so the build scores them
     const updated = takeUpdatedTests(ctx, { ownIds: target.ids });
+    // The holdout has no CI: its type-check and lint must pass on what is about to be merged (after the base and the put-back)
+    if (!checkHoldoutBeforeMerge(ctx, ctx, put).ok) {
+      log(`Not pushing the branch. Reports: ${ctx.reportRoot}`);
+      return 1;
+    }
     const changed = [...new Set([...holdoutChangedIds(ctx, `origin/${app.baseBranch}`), ...updated])];
     const url = openPr(ctx, {
       draft: false,
