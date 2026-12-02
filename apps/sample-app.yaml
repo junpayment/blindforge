@@ -59,6 +59,9 @@ regressAfterMerge: false
 # Once the judge blamed a still-failing ID on the implementation this many times, make it re-examine the test's
 # procedure first (0 turns it off)
 # judgeEscalateAfter: 2
+# When the judge is unsure, run those tests against the base branch twice first; passing there means this change
+# broke them, so they go back to the implementer (false: stop for a human at once)
+# unsureBaseCheck: true
 # After a pass, run this spec's tests this many more times without retries (0 turns it off)
 repeatCheck: 3
 # When the gates fail only on e2e tests in files the attempt didn't change, run the gates once more (false turns it off)
