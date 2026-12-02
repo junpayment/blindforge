@@ -706,7 +706,10 @@ function runHoldoutNow(ctx, { grep, args, label, env } = {}) {
     try {
       appUp = compose(ctx, ["--profile", "holdout", "up", "-d", "--build", "--wait", "app"], { capture: true, timeoutMin: 20 });
       if (appUp.status === 0) {
-        res = compose(ctx, ["--profile", "holdout", "run", "--rm", "-T", "holdout"], {
+        // --no-deps: the app is already up and healthy. Without it, `run` re-checks the app against its config, and when
+        // another build's `up --build` re-tagged the shared image meanwhile, it recreates the app: install, build and
+        // start all over again (a few minutes), seen on about 1 in 10 runs with builds in parallel
+        res = compose(ctx, ["--profile", "holdout", "run", "--rm", "--no-deps", "-T", "holdout"], {
           capture: true, timeoutMin: holdoutMinutes(ctx), watch: [progress, report], keepUp: true,
         });
       }
