@@ -372,10 +372,10 @@ blindforge status
 ## Measuring speed (`blindforge stats`)
 
 ```
-blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--json] [--gh] [--state-dir <dir>]
+blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--json] [--gh|--no-gh] [--state-dir <dir>]
 ```
 
-Computes speed and quality numbers from the run files blindforge already writes to `state/` (the same ones `status` reads), so you can compare before and after a change to the factory. `--since` defaults to 7 days ago and `--until` to now. Both take a date (`2026-03-01`, UTC midnight), a date-time (`2026-03-01T13:40` is local time, `2026-03-01T13:40Z` UTC) or `14d` (14 days ago), and filter runs by when they started. `--json` prints everything for scripts. It works offline; `--gh` also asks `gh issue view` when each issue was closed, which catches PRs merged by hand (exception paths). `--state-dir` reads another `state/` directory.
+Computes speed and quality numbers from the run files blindforge already writes to `state/` (the same ones `status` reads), so you can compare before and after a change to the factory. `--since` defaults to 7 days ago and `--until` to now. Both take a date (`2026-03-01`, UTC midnight), a date-time (`2026-03-01T13:40` is local time, `2026-03-01T13:40Z` UTC) or `14d` (14 days ago), and filter runs by when they started. `--json` prints everything for scripts. It works offline; `--gh` also asks `gh issue view` when each issue was closed, which catches PRs merged by hand (exception paths). `--slo` does this by default, since without the close times an issue merged by hand looks like a person still waiting and the human-wait and lead-time SLOs come out far worse than they are; `--no-gh` turns it off (offline). `--state-dir` reads another `state/` directory.
 
 ```sh
 blindforge stats my-app --since 14d                              # the last two weeks
