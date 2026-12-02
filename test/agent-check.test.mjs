@@ -27,6 +27,8 @@ test("related (default): full checks, only related e2e spec files, the gates run
   assert.match(note, /^Keep fixing until `pnpm lint && pnpm typecheck && pnpm test` all pass\./);
   assert.match(note, /run only the spec files you added or changed and the spec files that exercise the screens or APIs you changed, all in one command \(`pnpm e2e <file> <file> …`\)/);
   assert.match(note, /Don't run the whole e2e suite\./);
+  // The related files include every test that uses a text, name, role, route or test id the change touched
+  assert.match(note, /search all of the existing tests \(e2e and unit\) for each user-visible text, accessible name, role, route and test id you changed or removed/);
   assert.match(note, /The gates run the full e2e suite afterwards and report failures back to you by test name\./);
   // The fix prompt also points at the failing tests listed above it
   const fix = checkNote({ agentE2eCommand: "npx playwright test" }, "fix");

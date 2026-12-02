@@ -36,6 +36,14 @@ function e2eBudget({ checkCommand, e2eCommand, maxRuns }) {
     "Never run the same test more than twice: if it still fails, leave the rest of the e2e verification to the gates.";
 }
 
+// The tests a change breaks are often not the ones named after the feature: a renamed button, a removed navigation
+// element or a moved route breaks the tests of other screens that go through it, and the gates then fail one attempt
+// later (measured: most gate failures were app e2e tests of other screens). A person greps the tests for what they
+// changed before pushing; so does the agent
+const findAffected = "To find the spec files that exercise what you changed, don't go by file names alone: search all of the existing tests " +
+  "(e2e and unit) for each user-visible text, accessible name, role, route and test id you changed or removed (for example `git grep -l '<old text>'`), " +
+  "and include every e2e spec file that uses one. Update the unit tests the search finds in the same way.";
+
 // The {{checkNote}} text. prompt: "implement" (a numbered step) or "fix" (the closing line after the failures)
 export function checkNote(app, prompt = "implement") {
   const settings = agentCheckSettings(app);
@@ -48,7 +56,7 @@ export function checkNote(app, prompt = "implement") {
   if (e2e === "full") return `${first} ${e2eBudget(settings)}`;
   if (e2e === "none") return `${first} Don't run e2e tests. ${gates}`;
   const failing = prompt === "fix" ? ", the ones with failing tests listed above," : "";
-  return `${first} Of the e2e tests, run only the spec files you added or changed${failing} and the spec files that exercise the screens or APIs you changed, all in one command (\`${e2eCommand} <file> <file> …\`). Don't run the whole e2e suite. ${e2eBudget(settings)} ${gates}`;
+  return `${first} Of the e2e tests, run only the spec files you added or changed${failing} and the spec files that exercise the screens or APIs you changed, all in one command (\`${e2eCommand} <file> <file> …\`). Don't run the whole e2e suite. ${findAffected} ${e2eBudget(settings)} ${gates}`;
 }
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
