@@ -47,7 +47,7 @@ import {
 import { OUTPUT_PREFIX, attachmentsNote, failureAttachments } from "./judge-evidence.mjs";
 import { decideRescore } from "./sync-paths.mjs";
 import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, scoreKey } from "./score-cache.mjs";
-import { mergeBase, mergeMovingBase } from "./conflicts.mjs";
+import { baseMovedLine, decideBaseMerge, mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { mergeHoldoutPr, syncHoldoutBranch } from "./holdout-merge.mjs";
 import { checkScript, ensureHoldoutChecks, holdoutCheckCommands, staticChecksFindings, unionImports } from "./holdout-checks.mjs";
 import { acceptanceIds, guessSpec, withSpecLine } from "./flaky-spec.mjs";
@@ -1654,6 +1654,7 @@ function currentScoreKey(ctx, { requireClean = false } = {}) {
   try { specHash = hashText(readFileSync(join(ctx.workspace, ctx.target.file), "utf8")); } catch { /* no spec: no key */ }
   return scoreKey({
     workspaceTree: gitTree(ctx.workspace, { requireClean }),
+    baseCommit: ctx.baseSha,
     holdoutTree: gitTree(ctx.holdout),
     selection: {
       grep: buildScope(ctx).grep ?? "(all)", repeatCheck: ctx.app.repeatCheck ?? 3, excluded: [...ownedExclusions(ctx).keys()],
@@ -1815,6 +1816,59 @@ async function syncWithBase(ctx) {
   return { ok: false, result };
 }
 
+// Before an attempt or a scoring run (`when`: "attempt 3", "scoring attempt 3", "re-scoring attempt 3"): fetch the base
+// branch and, if it moved since this branch last merged it (ctx.baseSha), merge it in, as a person would before
+// carrying on. Otherwise an issue that merged meanwhile has its tests released (no longer owned by an open issue,
+// bin/test-owners.mjs) and scored here against code without its implementation. A conflict goes to the AI
+// (resolveConflicts), as on resume. No merge lock: this changes only the build's own branch. The hidden tests are
+// brought up to date too, as after any base merge. If the merge can't be done, the attempt goes on on the old base
+// (the merge before the PR tries again). Returns true when a newer base was merged (then the gates have to run again)
+async function mergeBaseBefore(ctx, when) {
+  const base = ctx.app.baseBranch;
+  const ref = `origin/${base}`;
+  const git = (...a) => sh("git", ["-C", ctx.workspace, ...a], { timeout: CLONE_TIMEOUT_MS });
+  const fetch = () => git("fetch", "-q", "origin", base);
+  let current = null;
+  try {
+    fetch();
+    current = git("rev-parse", ref);
+  } catch (e) {
+    log(`Could not fetch ${base} before ${when} (${String(e.message).split("\n")[0]}); carrying on with the base merged last`);
+    return false;
+  }
+  if (!decideBaseMerge({ merged: ctx.baseSha, current }).merge) return false;
+  const from = ctx.baseSha;
+  const reportDir = ctx.reportDir;
+  let merge;
+  try {
+    merge = await mergeMovingBase(ctx.workspace, ref, {
+      from,
+      fetch,
+      enabled: ctx.app.resolveConflicts !== false,
+      exceptions: ctx.app.exceptions,
+      log,
+      movedLine: (a, b) => baseMovedLine(ref, a, b, when),
+      resolve: ({ conflicted, round }) => {
+        try {
+          resolveConflicts(ctx, conflicted, join(reportDir, `resolve-conflicts-before-merge${round > 1 ? `-${round}` : ""}`));
+        } finally {
+          ctx.reportDir = reportDir;
+        }
+      },
+    });
+  } catch (e) {
+    if (e instanceof InfraError) throw e;
+    log(`Could not merge the new ${base} before ${when} (${String(e.message).split("\n")[0]}); carrying on on ${String(from).slice(0, 7)}`);
+    return false;
+  }
+  if (!merge.ok) log(`Carrying on with ${when} on ${String(merge.head).slice(0, 7)}; the merge before the PR tries ${base} again`);
+  if (merge.head === from) return false;
+  ctx.baseSha = merge.head;
+  sh("git", ["-C", ctx.holdout, "fetch", "-q", "origin"], { timeout: CLONE_TIMEOUT_MS });
+  sh("git", ["-C", ctx.holdout, "checkout", "-q", "--detach", "origin/HEAD"]);
+  return true;
+}
+
 // The implementation passed on the base it started from: merge in a moved base, then finish (merge) or keep fixing
 async function passedOn(ctx, result) {
   const synced = await syncWithBase(ctx);
@@ -1852,6 +1906,9 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
     ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}`);
     mkdirSync(ctx.reportDir, { recursive: true });
 
+    // The latest base first, so this attempt (and its score) is on top of what merged meanwhile
+    await mergeBaseBefore(ctx, `attempt ${attempt}`);
+
     let result = null;
     if (scoreFirst && attempt === 1) {
       const reused = reuseScore(ctx);
@@ -1866,6 +1923,8 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
       readUpdatedAppTests(ctx);
       commitWorkspace(ctx, attempt);
       warnUnjustifiedTestChanges(ctx);
+      // The AI may have worked for an hour: merge what landed meanwhile before scoring it
+      await mergeBaseBefore(ctx, `scoring attempt ${attempt}`);
     }
 
     result ??= score(ctx);
@@ -1904,17 +1963,21 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
       if (outcome.rescore) {
         ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}-rescore`);
         mkdirSync(ctx.reportDir, { recursive: true });
-        log(`attempt ${attempt}: re-scoring the same implementation with the corrected tests`);
+        // A newer base merged in changes the code too: then the gates run again, and a test that newly fails can't be
+        // blamed on the test fix alone
+        const merged = await mergeBaseBefore(ctx, `re-scoring attempt ${attempt}`);
+        log(`attempt ${attempt}: re-scoring the same implementation with the corrected tests${merged ? ` on the new ${app.baseBranch}` : ""}`);
         const before = new Set(result.ids);
-        result = score(ctx, { skipGates: true });
+        result = score(ctx, { skipGates: !merged });
         // Only the tests changed, so a test that passed before and fails now was broken by the test fix.
         // That goes back to the test writer, never to the implementer (who could never fix it)
-        const broken = result.ids.filter((id) => id !== "HARNESS" && !before.has(id));
+        const broken = merged ? [] : result.ids.filter((id) => id !== "HARNESS" && !before.has(id));
         if (broken.length > 0 && repairTestRegression(ctx, broken, judgeCalls.length)) {
           ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}-rescore-2`);
           mkdirSync(ctx.reportDir, { recursive: true });
+          const mergedAgain = await mergeBaseBefore(ctx, `re-scoring attempt ${attempt}`);
           log(`attempt ${attempt}: re-scoring again after repairing the tests`);
-          result = score(ctx, { skipGates: true });
+          result = score(ctx, { skipGates: !mergedAgain });
         }
         if (result.passed) {
           log(`attempt ${attempt}: passed with the corrected tests`);

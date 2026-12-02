@@ -8,7 +8,7 @@ import {
   SCORE_RECORD_VERSION, decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord, reusableResult, sameKey, scoreKey,
 } from "../bin/score-cache.mjs";
 
-const parts = { workspaceTree: "t1", holdoutTree: "h1", selection: { grep: "(^| )(A1|A2) |@golden", repeatCheck: 3 }, specHash: hashText("spec") };
+const parts = { workspaceTree: "t1", baseCommit: "b1", holdoutTree: "h1", selection: { grep: "(^| )(A1|A2) |@golden", repeatCheck: 3 }, specHash: hashText("spec") };
 const failed = { passed: false, gates: true, empty: false, ids: ["A2"], failures: "Failed holdout scenarios: A2" };
 const recordOf = (result = failed, keyParts = parts) =>
   parseRecord(JSON.stringify(makeRecord({ key: scoreKey(keyParts), result, at: "2026-01-01T00:00:00.000Z", reportDir: "/r/attempt-3" })));
@@ -16,6 +16,7 @@ const recordOf = (result = failed, keyParts = parts) =>
 test("the key needs every part; the selection is compared as text", () => {
   assert.equal(scoreKey({ ...parts, workspaceTree: null }), null);
   assert.equal(scoreKey({ ...parts, holdoutTree: "" }), null);
+  assert.equal(scoreKey({ ...parts, baseCommit: null }), null);
   assert.equal(scoreKey({ ...parts, specHash: undefined }), null);
   assert.equal(scoreKey({ ...parts, selection: undefined }), null);
   assert.ok(sameKey(scoreKey(parts), scoreKey({ ...parts, selection: { ...parts.selection } })));
@@ -32,6 +33,7 @@ test("any part of the key differs: score again, saying what changed", () => {
   const record = recordOf();
   const cases = [
     [{ workspaceTree: "t2" }, "the code changed"],
+    [{ baseCommit: "b2" }, "a newer base branch was merged in"],
     [{ holdoutTree: "h2" }, "the hidden tests changed"],
     [{ selection: { grep: "(^| )(A1) |@golden", repeatCheck: 3 } }, "the test selection changed"],
     [{ specHash: hashText("spec v2") }, "the spec changed"],
@@ -40,6 +42,22 @@ test("any part of the key differs: score again, saying what changed", () => {
     const d = decideReuse({ record, key: scoreKey({ ...parts, ...change }) });
     assert.deepEqual(d, { reuse: false, reason });
   }
+});
+
+test("a base merge that left the tree as it was still invalidates the score", () => {
+  // e.g. the other issue's change was already in the branch, but its tests are released only now that it merged
+  const record = recordOf();
+  const key = scoreKey({ ...parts, baseCommit: "b2" });
+  assert.equal(key.workspaceTree, record.key.workspaceTree);
+  assert.ok(!sameKey(record.key, key));
+  assert.deepEqual(decideReuse({ record, key }), { reuse: false, reason: "a newer base branch was merged in" });
+});
+
+test("records of the previous version (no base commit in the key) are ignored", () => {
+  const { baseCommit, ...v1Key } = scoreKey(parts);
+  const v1 = { ...makeRecord({ key: scoreKey(parts), result: failed }), version: 1, key: v1Key };
+  assert.equal(parseRecord(JSON.stringify(v1)), null);
+  assert.equal(parseRecord(JSON.stringify({ ...v1, version: SCORE_RECORD_VERSION })), null);
 });
 
 test("a scope that now includes referenced IDs does not reuse the old score", () => {

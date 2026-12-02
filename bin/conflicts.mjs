@@ -220,16 +220,17 @@ function finishMerge(dir, base, { head, conflicted, snapshot }, { log = () => {}
 // fetched again, since another build may have merged meanwhile. After `maxResolutions` resolutions a further conflict
 // is not resolved. Returns { ok, head, resolved, reason? }: head is the base commit merged last. On ok the lock is held;
 // otherwise it is let go and the branch is where the last good merge left it
+// movedLine(head, next): the log line for each merge (default: the one for the merge before merging the PR)
 export async function mergeMovingBase(dir, baseRef, {
   from, fetch = () => {}, acquire = async () => {}, release = () => {}, enabled = true, maxResolutions = 3, exceptions = [],
-  resolve, log = () => {},
+  resolve, log = () => {}, movedLine = null,
 } = {}) {
   let head = from;
   for (let resolved = 0; ;) {
     await fetch();
     const next = out(dir, ["rev-parse", baseRef]);
     if (next === head) return { ok: true, head, resolved };
-    log(`${baseRef} moved while this build ran (${String(head).slice(0, 7)} → ${next.slice(0, 7)}). Merging it in`);
+    log(movedLine ? movedLine(head, next) : `${baseRef} moved while this build ran (${String(head).slice(0, 7)} → ${next.slice(0, 7)}). Merging it in`);
     const round = resolved + 1;
     const merge = await mergeBase(dir, baseRef, {
       enabled: enabled && resolved < maxResolutions,
@@ -252,4 +253,23 @@ export async function mergeMovingBase(dir, baseRef, {
     resolved++;
     await acquire();
   }
+}
+
+// ---- Before every attempt and every scoring run ----
+// A build can run for hours. Meanwhile another issue may merge, and its tests (rewritten to its new behaviour) stop
+// being excluded from this build's runs as soon as it closes (bin/test-owners.mjs). Scored against a branch still on
+// the old base, they fail through no fault of this issue's code or of the tests. So, as a person would, the build
+// merges the latest base before each attempt and before each scoring run, not only once it passed.
+// merged: the base commit the branch last merged (or was cloned from); current: the base branch's commit now.
+// Returns { merge, reason }
+export function decideBaseMerge({ merged, current }) {
+  if (!current) return { merge: false, reason: "could not read the base branch" };
+  if (!merged) return { merge: true, reason: "no base merged yet" };
+  if (String(merged) === String(current)) return { merge: false, reason: "the base branch has not moved" };
+  return { merge: true, reason: "the base branch moved" };
+}
+
+// "origin/main moved (abc1234 → def5678): merging it in before attempt 3"
+export function baseMovedLine(baseRef, from, to, when) {
+  return `${baseRef} moved (${String(from ?? "").slice(0, 7)} → ${String(to ?? "").slice(0, 7)}): merging it in before ${when}`;
 }

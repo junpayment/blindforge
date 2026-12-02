@@ -257,3 +257,8 @@ test("stageLabel: short stage keys get readable names; a heavy-slot wait is not 
   assert.deepEqual(classify("waiting for a heavy slot for gates (1 in use: #7 gates; at most 1 at once)"), {});
   assert.deepEqual(classify("got heavy slot 1/1 for gates after waiting 2m"), {});
 });
+
+test("classify: merging a moved base before an attempt belongs to the attempt stage", () => {
+  assert.deepEqual(classify("origin/main moved (abc1234 → def5678): merging it in before attempt 3"), { stage: "attempt" });
+  assert.deepEqual(classify("origin/main moved (abc1234 → def5678): merging it in before re-scoring attempt 2"), { stage: "attempt" });
+});
