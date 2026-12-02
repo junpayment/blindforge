@@ -50,7 +50,7 @@ import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord
 import { baseMovedLine, decideBaseMerge, mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { mergeHoldoutPr, syncHoldoutBranch } from "./holdout-merge.mjs";
 import { checkScript, ensureHoldoutChecks, holdoutCheckCommands, staticChecksFindings, unionImports } from "./holdout-checks.mjs";
-import { acceptanceIds, guessSpec, withSpecLine } from "./flaky-spec.mjs";
+import { acceptanceIds, guessSpec, issueFromCommit, withSpecLine } from "./flaky-spec.mjs";
 import {
   describeFailure, failedTwice, flakyItem, rerunCommand, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
 } from "./gates-flaky.mjs";
@@ -946,7 +946,7 @@ function noteFlaky(ctx, items, how, { repo = ctx.app.holdoutRepo } = {}) {
         "Fix the test so it waits for the state it checks: no fixed sleeps, no reads that don't wait, nothing measured mid-animation. If the app itself is racy, say so here, so it can be fixed in the app.",
       ].join("\n");
       // In the app repo the issue is something to build: name the spec, so `blindforge build` takes it as it is
-      if (repo === ctx.app.repo) body = withSpecLine(body, guessSpec(x, appSpecs(ctx.workspace)));
+      if (repo === ctx.app.repo) body = withSpecLine(body, guessSpec({ ...x, addedBy: addedByIssue(ctx.workspace, x.file) }, appSpecs(ctx.workspace)));
       sh("gh", ["issue", "create", "-R", repo, "--title", title, "--body", body]);
       log(`flaky: opened an issue in ${repo} for ${x.id}`);
     } catch (e) {
@@ -1388,6 +1388,16 @@ function othersUnimplemented(ctx) {
     try { ctx.othersUnimplemented = openSpecList(ctx.app, ctx.workspace, ctx.issue); } catch { ctx.othersUnimplemented = []; }
   }
   return ctx.othersUnimplemented;
+}
+
+// The issue whose build added a file to the app repo, from the commit that added it (git log), or null
+function addedByIssue(workspace, file) {
+  if (!file) return null;
+  try {
+    return issueFromCommit(sh("git", ["-C", workspace, "log", "--diff-filter=A", "--format=%B", "--", file]));
+  } catch {
+    return null;
+  }
 }
 
 // Tests a merged regress triage fix changed to the behaviour of a spec that isn't implemented yet (its finding or
