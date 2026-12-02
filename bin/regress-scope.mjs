@@ -31,7 +31,16 @@ export function fullRegressEvery(app) {
 
 // Extra Playwright arguments for regression runs ("--workers=N"), or "" to keep the holdout's own setting
 export function regressWorkersArg(app) {
-  const w = app?.regressWorkers;
+  return workersArg(app?.regressWorkers);
+}
+
+// The same for the hidden-test runs of a build (scoring, the check against the unimplemented app, the judge's base
+// runs): scoreWorkers. Unset keeps the holdout's own setting (Playwright's default is half the CPUs)
+export function scoreWorkersArg(app) {
+  return workersArg(app?.scoreWorkers);
+}
+
+function workersArg(w) {
   if (Number.isInteger(w) && w > 0) return `--workers=${w}`;
   if (typeof w === "string" && /^(\d+|\d+%)$/.test(w.trim()) && !/^0+%?$/.test(w.trim())) return `--workers=${w.trim()}`;
   return "";

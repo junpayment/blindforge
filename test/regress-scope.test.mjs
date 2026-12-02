@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   affectedIds, buildScopeIds, fullRegressDue, fullRegressEvery, holdoutTestIds, noteFullRegress, planRegressAfterMerge,
-  preMergeFailures, preMergeFullRegress, readRegressCount, fullRunPassedOn, regressPlanNow, referencedNote, regressMode, regressWorkersArg, runFullRegressIfDue, scopeLabel,
+  preMergeFailures, preMergeFullRegress, readRegressCount, fullRunPassedOn, regressPlanNow, referencedNote, regressMode, regressWorkersArg, scoreWorkersArg, runFullRegressIfDue, scopeLabel,
   scoreReferenced,
 } from "../bin/regress-scope.mjs";
 
@@ -200,4 +200,12 @@ test("regressPlanNow: a due full run is put off while other builds or runs work;
   assert.deepEqual(regressPlanNow("full", [{ command: "build", pid: 2, target: "7" }]), { plan: "affected", putOff: true });
   assert.deepEqual(regressPlanNow("affected", [{ command: "build", pid: 2 }]), { plan: "affected", putOff: false });
   assert.deepEqual(regressPlanNow(null, [{ command: "build", pid: 2 }]), { plan: null, putOff: false });
+});
+
+test("scoreWorkersArg: like regressWorkers, from scoreWorkers", () => {
+  assert.equal(scoreWorkersArg({ scoreWorkers: 3 }), "--workers=3");
+  assert.equal(scoreWorkersArg({ scoreWorkers: "50%" }), "--workers=50%");
+  assert.equal(scoreWorkersArg({ scoreWorkers: 0 }), "");
+  assert.equal(scoreWorkersArg({ regressWorkers: 4 }), "");
+  assert.equal(scoreWorkersArg(undefined), "");
 });
