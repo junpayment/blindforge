@@ -25,6 +25,8 @@ test("parseArgs", () => {
     { app: "app", issues: ["3", "4"], parallel: 2, regressAtEnd: false, dryRun: true });
   assert.equal(parseArgs(["app", "1", "--parallel=3", "--regress-at-end"]).regressAtEnd, true);
   assert.throws(() => parseArgs(["app"]));
+  // No issues only with --regress-at-end: the full run once the app is idle
+  assert.deepEqual(parseArgs(["app", "--regress-at-end"]).issues, []);
   assert.throws(() => parseArgs(["app", "1", "--parallel", "0"]));
   assert.throws(() => parseArgs(["app", "x"]));
   assert.throws(() => parseArgs(["app", "1", "--nope"]));
