@@ -56,7 +56,7 @@ import {
 } from "./gates-flaky.mjs";
 import {
   affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressPlanNow, preMergeFailures, preMergeFullRegress, readRegressCount,
-  referencedNote, regressWorkersArg, scopeLabel, scoreReferenced,
+  referencedNote, regressWorkersArg, scoreWorkersArg, scopeLabel, scoreReferenced,
 } from "./regress-scope.mjs";
 import {
   decideTriage, knownCausesNote, parseRecentLog, regressionCauses, proposedSpecFile, regressNote, runTriage, specsOf, sweepNote, testCauses, triageFixOwners, triageNames, triageSettings, triageTable,
@@ -696,6 +696,11 @@ function runHoldout(ctx, opts = {}) {
 
 // env: extra environment for the holdout container (regress: the ratio stop, see regress-stop.mjs)
 function runHoldoutNow(ctx, { grep, args, label, env } = {}) {
+  // A build's runs (an issue number) take scoreWorkers when nothing more specific was asked for (no args here and no
+  // HOLDOUT_ARGS of the caller's own, like the check against the unimplemented app); regression runs pass regressWorkers
+  if (args === undefined && ctx.extraEnv?.HOLDOUT_ARGS === undefined && typeof ctx.issue === "number") {
+    args = scoreWorkersArg(ctx.app) || undefined;
+  }
   // Stop Playwright a little before the container's limit, so a test that hangs still leaves a report
   // (the hung test shows up as timed out) instead of an empty one and a wasted retry
   const limit = holdoutMinutes(ctx);
