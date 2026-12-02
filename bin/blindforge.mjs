@@ -52,7 +52,7 @@ import { mergeHoldoutPr, syncHoldoutBranch } from "./holdout-merge.mjs";
 import { checkScript, ensureHoldoutChecks, holdoutCheckCommands, staticChecksFindings, unionImports } from "./holdout-checks.mjs";
 import { acceptanceIds, guessSpec, withSpecLine } from "./flaky-spec.mjs";
 import {
-  describeFailure, failedTwice, flakyItem, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
+  describeFailure, failedTwice, flakyItem, rerunCommand, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
 } from "./gates-flaky.mjs";
 import {
   affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, preMergeFailures, preMergeFullRegress, readRegressCount,
@@ -607,9 +607,20 @@ function runGatesRetryingUnrelated(ctx) {
   if (!decision.retry) return false;
   const failed = [...failures.e2e, ...failures.unit];
   const names = failed.map(describeFailure).join(", ");
-  log(`gates: only tests in files this attempt didn't change failed (e2e, or unit tests that timed out: ${names}). Running the gates once more`);
+  // Only the failed e2e tests when the app says how (gatesRerunCommand): lint, typecheck, unit tests and the rest of
+  // the e2e suite already passed, and running them all again took a whole gates run (about 5 minutes) each time
+  const only = rerunCommand(ctx.app.gatesRerunCommand, failures);
+  log(`gates: only tests in files this attempt didn't change failed (e2e, or unit tests that timed out: ${names}). Running the gates once more${only ? ", only the failed e2e tests" : ""}`);
   copyFileSync(join(ctx.reportDir, "gates.log"), join(ctx.reportDir, "gates-first.log"));
-  if (!runGates(ctx)) {
+  const savedEnv = ctx.extraEnv;
+  if (only) ctx.extraEnv = { ...ctx.extraEnv, GATES_COMMAND: only };
+  let again;
+  try {
+    again = runGates(ctx);
+  } finally {
+    ctx.extraEnv = savedEnv;
+  }
+  if (!again) {
     const twice = failedTwice(failures, parseGatesFailures(readGatesLog(ctx)));
     log(`gates: failed again on the re-run${twice.length ? `; not flaky, so not re-run again in this run: ${twice.join(", ")}` : ""}`);
     if (twice.length && ctx.confirmedReal) {

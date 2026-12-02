@@ -27,7 +27,7 @@ export function phaseOf(m) {
   // The new tests' run against the unimplemented app is part of writing them
   if (/^holdout: acceptance tests \(\d+ new tests against the unimplemented app\)/.test(m)) return "holdout-writer";
   if (/^holdout: acceptance tests/.test(m)) return "holdout";
-  if (/^gates: lint/.test(m) || /Running the gates once more$/.test(m)) return "gates";
+  if (/^gates: lint/.test(m) || /Running the gates once more/.test(m)) return "gates";
   return null;
 }
 
