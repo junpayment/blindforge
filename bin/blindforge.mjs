@@ -1977,13 +1977,20 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
         result = score(ctx, { skipGates: !merged });
         // Only the tests changed, so a test that passed before and fails now was broken by the test fix.
         // That goes back to the test writer, never to the implementer (who could never fix it)
-        const broken = merged ? [] : result.ids.filter((id) => id !== "HARNESS" && !before.has(id));
-        if (broken.length > 0 && repairTestRegression(ctx, broken, judgeCalls.length)) {
-          ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}-rescore-2`);
+        let broken = merged ? [] : result.ids.filter((id) => id !== "HARNESS" && !before.has(id));
+        // Up to judgeRepairRounds repairs while tests the fix broke still fail: handing them to the implementer instead
+        // costs a whole attempt that can't help (seen: a 14-minute attempt on two tests the first repair didn't fix)
+        const rounds = repairRounds(app);
+        for (let round = 1; round <= rounds && broken.length > 0; round++) {
+          if (!repairTestRegression(ctx, broken, judgeCalls.length, round)) break;
+          ctx.reportDir = join(ctx.reportRoot, `attempt-${attempt}-rescore-${round + 1}`);
           mkdirSync(ctx.reportDir, { recursive: true });
           const mergedAgain = await mergeBaseBefore(ctx, `re-scoring attempt ${attempt}`);
-          log(`attempt ${attempt}: re-scoring again after repairing the tests`);
+          log(`attempt ${attempt}: re-scoring again after repairing the tests${round > 1 ? ` (repair ${round})` : ""}`);
           result = score(ctx, { skipGates: !mergedAgain });
+          if (mergedAgain) break;
+          const still = new Set(result.ids);
+          broken = broken.filter((id) => still.has(id));
         }
         if (result.passed) {
           log(`attempt ${attempt}: passed with the corrected tests`);
@@ -2315,10 +2322,15 @@ function fixTestsFromJudge(ctx, items, dir, n = 1, {
 }
 
 // A test fix broke tests that used to pass. Show the writer their errors (its own tests, so it may see them) and let it repair them
-function repairTestRegression(ctx, ids, n = 1) {
-  log(`judge: the test fix broke ${ids.join(", ")}, which passed before. Sending them back to the test writer`);
+// How many times the test writer may repair tests a judge fix broke before the run moves on (judgeRepairRounds, default 2)
+const repairRounds = (app) => (Number.isInteger(app?.judgeRepairRounds) && app.judgeRepairRounds >= 1 ? app.judgeRepairRounds : 2);
+
+function repairTestRegression(ctx, ids, n = 1, round = 1) {
+  log(`judge: the test fix broke ${ids.join(", ")}, which passed before. Sending them back to the test writer${round > 1 ? ` (repair ${round}: still failing after the last one)` : ""}`);
   const review = baseRunReview(join(ctx.reportDir, "report.json"), ids);
-  const { dir, repairBranch: branch } = judgeCallNames(ctx.issue, n);
+  const names = judgeCallNames(ctx.issue, n);
+  const dir = round > 1 ? `${names.dir}-repair-${round}` : names.dir;
+  const branch = round > 1 ? `${names.repairBranch}-${round}` : names.repairBranch;
   sh("git", ["-C", ctx.holdout, "checkout", "-q", "-B", branch]);
   const start = sh("git", ["-C", ctx.holdout, "rev-parse", "HEAD"]).trim();
   const wctx = { ...ctx, workspace: ctx.holdout, appSrc: ctx.workspace, reportDir: join(ctx.reportRoot, dir, "repair"), branch };
