@@ -2742,6 +2742,7 @@ async function specDraft(app, issue) {
   if (offNumber.length) log(`The spec file does not use the number ${specNumber} it was given: ${offNumber.join(", ")}`);
 
   const summary = readFileSync(join(ctx.reportDir, "agent.log"), "utf8").split("\n--- stderr ---")[0].trim();
+  const check = ctx.app.specCheck === false ? null : checkSpecDraft(ctx, issue, issueJson.title, added);
   const url = openPr(ctx, {
     draft: false,
     force: true, // Overwrite the branch even if a previous spec PR that was closed (not merged) left it behind
@@ -2753,6 +2754,7 @@ async function specDraft(app, issue) {
       `2. Once merged, run \`blindforge build ${app.name} ${issue}\` (writes the holdout from the acceptance criteria, then implements)`,
       "",
       `Refs #${issue}`,
+      ...(check ? ["", "### Consistency check against the existing specs", "", check] : []),
       "",
       "<details><summary>Agent summary</summary>",
       "",
@@ -2764,6 +2766,45 @@ async function specDraft(app, issue) {
   rmSync(ctx.workspace, { recursive: true, force: true });
   log(`Opened the spec PR: ${url}`);
   return 0;
+}
+
+// A second agent reads the draft against every existing spec and the code, and fixes in place what contradicts a newer
+// spec (or adds it to the open questions). A contradiction otherwise surfaces only when the build's tests fail and the
+// judge traces them to the spec: a draft, a spec PR and a resume later (seen twice in one day: rules and links newer
+// specs had removed). Returns its findings for the PR body, or null when it could not run. specCheck: false skips it
+function checkSpecDraft(ctx, issue, title, added) {
+  const specFile = added.find((f) => f.endsWith(".md")) ?? added[0];
+  const findingsFile = join(ctx.workspace, ".blindforge-spec-check.md");
+  rmSync(findingsFile, { force: true });
+  const cctx = { ...ctx, reportDir: join(ctx.reportDir, "check") };
+  mkdirSync(cctx.reportDir, { recursive: true });
+  try {
+    runAgent(cctx, render("spec-check.md", { issue, title, specFile }), "check");
+  } catch (e) {
+    log(`spec check: could not run (${e.message.split("\n")[0]}). Opening the draft as it is`);
+    return null;
+  }
+  // Only the draft may change; anything else the checker touched is put back
+  const git = (...a) => sh("git", ["-C", ctx.workspace, ...a]);
+  const status = git("status", "--porcelain", "--untracked-files=all").split("\n").filter(Boolean)
+    .map((l) => ({ untracked: l.startsWith("??"), file: l.slice(3) }))
+    .filter((x) => !added.includes(x.file) && x.file !== ".blindforge-spec-check.md");
+  const tracked = status.filter((x) => !x.untracked).map((x) => x.file);
+  const untracked = status.filter((x) => x.untracked).map((x) => x.file);
+  if (tracked.length) git("checkout", "-q", "--", ...tracked);
+  for (const f of untracked) rmSync(join(ctx.workspace, f), { recursive: true, force: true });
+  if (status.length) log(`spec check: put back changes outside the draft: ${status.map((x) => x.file).join(", ")}`);
+  let findings = "";
+  try { findings = readFileSync(findingsFile, "utf8").trim(); } catch { /* none written */ }
+  rmSync(findingsFile, { force: true });
+  if (git("status", "--porcelain", "--", ...added).trim()) {
+    git("add", "--", ...added);
+    git("commit", "-q", "-m", `spec: issue #${issue} fix contradictions with existing specs`);
+    log(`spec check: fixed the draft against the existing specs`);
+  } else {
+    log("spec check: no contradiction found");
+  }
+  return findings || "- none";
 }
 
 // Have the AI write the holdout from the spec's acceptance criteria. No human review; instead, mechanical checks:
