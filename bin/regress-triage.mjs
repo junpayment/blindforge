@@ -512,7 +512,9 @@ export function triageRows({ sorted, specOf, testResults = new Map(), issues = n
   }
   for (const x of sorted.implementation) {
     const n = issues.get(x.id);
-    rows.push({ id: x.id, spec: spec(x.id), verdict: "implementation", outcome: n ? `regression: #${n}${added.has(x.id) ? " (added to the open issue with the same cause)" : ""}` : "regression (the issue could not be opened)" });
+    rows.push({ id: x.id, spec: spec(x.id), verdict: "implementation", outcome: testResults.get(x.id) === "passes"
+      ? "passed on a re-run: the failure didn't repeat, so no regression issue (an overloaded machine or a flaky test)"
+      : n ? `regression: #${n}${added.has(x.id) ? " (added to the open issue with the same cause)" : ""}` : "regression (the issue could not be opened)" });
   }
   for (const x of sorted.spec) {
     const url = specPrs.get(x.id);
@@ -610,8 +612,12 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
   const counted = rerunIds.filter((id) => !otherVerdict.has(id) || fixed.includes(id));
   // The judge's unsure tests run once more too, in the same run: a failure that doesn't repeat (timeouts while the
   // machine was overloaded, a flaky test) is what a person would rule out first, before asking anyone about it
-  // (Not the ones made unsure because their verdict rested on an unimplemented spec: those fail until it is built)
-  const unsureIds = sorted.unsure.filter((x) => !x.ignored).map((x) => x.id).filter((id) => !rerunIds.includes(id));
+  // (Not the ones made unsure because their verdict rested on an unimplemented spec: those fail until it is built).
+  // So do its implementation verdicts, before any regression issue is filed: a real regression fails again, and one
+  // that passes was a timing-sensitive test under load (seen: a "regression" whose build tried three times to fix an
+  // app that passed the test 9 times out of 10 on an idle machine)
+  const implIds = sorted.implementation.filter((x) => !x.ignored).map((x) => x.id);
+  const unsureIds = [...sorted.unsure.filter((x) => !x.ignored).map((x) => x.id), ...implIds].filter((id) => !rerunIds.includes(id));
   if (rerunIds.length || unsureIds.length) {
     let summary = [];
     try { summary = rerun([...rerunIds, ...unsureIds]) ?? []; } catch (e) { log(`regress triage: could not re-run the fixed tests: ${String(e?.message ?? e).split("\n")[0]}`); }
@@ -627,15 +633,18 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
     if (unsureIds.length) {
       for (const id of unsureIds) testResults.set(id, outcome(id) === "passes" ? "passes" : "unsure");
       const gone = unsureIds.filter((id) => testResults.get(id) === "passes");
-      log(`regress triage: the unsure tests on a re-run: ${gone.length} of ${unsureIds.length} pass${gone.length ? ` (the failure didn't repeat: ${gone.join(", ")})` : ""}`);
+      log(`regress triage: the unsure and implementation tests on a re-run: ${gone.length} of ${unsureIds.length} pass${gone.length ? ` (the failure didn't repeat: ${gone.join(", ")})` : ""}`);
     }
   }
+  // An implementation verdict whose test passed on the re-run files no regression issue
+  const didntRepeat = new Set(implIds.filter((id) => testResults.get(id) === "passes"));
+  const filed = sorted.implementation.filter((x) => !didntRepeat.has(x.id));
 
   // One issue per cause for the regressions, or a comment on the open one that already has it
   const issues = new Map();
   const added = new Set();
   const short = (c) => c.length > 80 ? `${c.slice(0, 79)}…` : c;
-  for (const group of groupByCause(sorted.implementation, specOf, { specFiles })) {
+  for (const group of groupByCause(filed, specOf, { specFiles })) {
     const target = commentIssue ? matchExisting(group, existing) : null;
     const { title, body, dropped } = target ? { title: null, ...regressionComment(group, issueContext) } : regressionIssue(group, issueContext);
     if (dropped.length) log(`regress triage: dropped ${dropped.length} sentence${dropped.length === 1 ? "" : "s"} that looked like test details from the hints for ${[...new Set(dropped.map((d) => d.id))].join(", ")}`);

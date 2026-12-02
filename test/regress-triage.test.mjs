@@ -180,8 +180,11 @@ test("unresolvedIds and triageNames", () => {
 });
 
 // A stub judge per batch, and recorders for every effect
-function harness(verdicts, { rerun = (ids) => ids.map((id) => ({ id, status: "passed" })), fixOk = true, swept = null } = {}) {
+// By default the re-run passes the tests the writer fixed (and swept) and fails the rest: a regression fails again
+function harness(verdicts, { rerun = null, fixOk = true, swept = null } = {}) {
   const calls = { judge: [], fix: [], rerun: [], issues: [], comments: [], specs: [] };
+  const fixedIds = new Set();
+  rerun ??= (ids) => ids.map((id) => ({ id, status: fixedIds.has(id) ? "passed" : "failed" }));
   let issueNo = 100;
   return {
     calls,
@@ -189,7 +192,9 @@ function harness(verdicts, { rerun = (ids) => ids.map((id) => ({ id, status: "pa
       judge: (batch, n, opts) => { calls.judge.push({ ids: batch.ids, n, causes: opts?.causes ?? [] }); return verdicts(batch, n); },
       fixTests: (items, { n, causes }) => {
         calls.fix.push({ ids: items.map((x) => x.id), n, ...(swept ? { causes } : {}) });
-        return swept ? { ok: fixOk, swept: swept(items, n) } : fixOk;
+        const more = swept ? swept(items, n) : [];
+        if (fixOk) for (const id of [...items.map((x) => x.id), ...(more ?? [])]) fixedIds.add(id);
+        return swept ? { ok: fixOk, swept: more } : fixOk;
       },
       rerun: (ids) => { calls.rerun.push(ids); return rerun(ids); },
       openIssue: (x) => { calls.issues.push(x); return ++issueNo; },
@@ -210,12 +215,14 @@ test("runTriage routes each verdict: tests fixed and re-run, regressions to one 
     C2: { verdict: "implementation", toImplementer: "Steps: e." },
     Z9: { verdict: "unsure", question: "which?" },
   };
-  const { calls, deps } = harness((batch) => ({ ids: batch.ids.map((id) => ({ id, ...table[id] })) }));
+  // On the re-run the fixed A1 and the unsure Z9 pass; the implementation verdicts fail again
+  const { calls, deps } = harness((batch) => ({ ids: batch.ids.map((id) => ({ id, ...table[id] })) }),
+    { rerun: (ids) => ids.map((id) => ({ id, status: ["A1", "Z9"].includes(id) ? "passed" : "failed" })) });
   const out = runTriage({ ids, failing: ids, specOf, ...deps, issueContext: { sha: "abc", base: "main", regressIssue: 5 } });
   assert.equal(calls.judge.length, 1);
   assert.deepEqual(calls.fix, [{ ids: ["A1"], n: 1 }]);
-  // The unsure Z9 runs once more with the fixed A1, and passes there: the failure didn't repeat
-  assert.deepEqual(calls.rerun, [["A1", "Z9"]]);
+  // The unsure Z9 and the implementation verdicts run once more with the fixed A1; Z9 passes there
+  assert.deepEqual(calls.rerun, [["A1", "Z9", "A2", "A3", "C2"]]);
   assert.deepEqual(calls.issues.map((i) => [i.spec, i.ids]), [["specs/001-sign-in.md", ["A2", "A3"]], ["specs/003-history.md", ["C2"]]]);
   assert.equal(calls.issues[0].body.split("\n")[0], "spec: specs/001-sign-in.md");
   assert.deepEqual(calls.specs, [{ ids: ["C1"], n: 1 }]);
@@ -577,5 +584,17 @@ test("runTriage: an unsure test that fails again on the re-run stays for a human
   assert.deepEqual(calls.rerun, [["Z9"]]);
   assert.deepEqual(out.unresolved, ["Z9"]);
   assert.match(out.rows[0].outcome, /^needs a human: which\?/);
-  assert.ok(logs.includes("regress triage: the unsure tests on a re-run: 0 of 1 pass"));
+  assert.ok(logs.includes("regress triage: the unsure and implementation tests on a re-run: 0 of 1 pass"));
+});
+
+test("runTriage: an implementation verdict whose test passes on the re-run files no regression issue", () => {
+  const ids = ["A2", "A3"];
+  const { calls, deps } = harness(() => ({ ids: [
+    { id: "A2", verdict: "implementation", toImplementer: "Steps: a." },
+    { id: "A3", verdict: "implementation", toImplementer: "Steps: b." },
+  ] }), { rerun: (ids) => ids.map((id) => ({ id, status: id === "A2" ? "passed" : "failed" })) });
+  const out = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...deps });
+  assert.deepEqual(calls.issues.map((i) => i.ids), [["A3"]]);
+  assert.deepEqual(out.unresolved, ["A3"]);
+  assert.match(out.rows.find((r) => r.id === "A2").outcome, /passed on a re-run: the failure didn't repeat, so no regression issue/);
 });
