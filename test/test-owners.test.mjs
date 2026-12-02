@@ -217,7 +217,8 @@ test("the ledger records, overwrites with the latest issue, and prunes closed is
     assert.deepEqual(readOwners("app", { stateDir }), {});
     assert.deepEqual(recordOwners("app", 7, ["A2", "A1", "A1"], { stateDir, at: "t1" }), ["A1", "A2"]);
     recordOwners("app", 9, ["A2", "B1"], { stateDir, at: "t2" });
-    assert.deepEqual(readOwners("app", { stateDir }), { A1: { issue: 7, at: "t1" }, A2: { issue: 9, at: "t2" }, B1: { issue: 9, at: "t2" } });
+    // A2 was changed by #7 and then #9: #9 owns it, and #7 is kept until it closes
+    assert.deepEqual(readOwners("app", { stateDir }), { A1: { issue: 7, at: "t1" }, A2: { issue: 9, at: "t2", others: [7] }, B1: { issue: 9, at: "t2" } });
     assert.deepEqual(recordOwners("app", "regress", ["A1"], { stateDir }), []);
     assert.deepEqual(recordOwners("app", 7, [], { stateDir }), []);
     assert.equal(pruneOwners("app", [9], { stateDir }), 1);
@@ -311,6 +312,32 @@ test("recordRegressionOwners writes the ledger only when something is added", ()
     // Once #12 closes, its entries are pruned like any other
     pruneOwners("app", [7], { stateDir });
     assert.deepEqual(Object.keys(readOwners("app", { stateDir })), ["A1"]);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a test two open issues changed waits for both: excluded from each one's build until the other closes", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "owners-multi-"));
+  try {
+    recordOwners("app", 373, ["K75", "H37"], { stateDir, at: "t1" });
+    recordOwners("app", 371, ["K75"], { stateDir, at: "t2" });
+    const owners = readOwners("app", { stateDir });
+    assert.deepEqual(owners.K75, { issue: 371, at: "t2", others: [373] });
+    // Each build leaves it out (the other is open); a run with no issue of its own leaves it out too
+    assert.deepEqual([...excludedByOwners(owners, { self: 371, openIssues: [371, 373] })], [["H37", 373], ["K75", 373]]);
+    assert.deepEqual([...excludedByOwners(owners, { self: 373, openIssues: [371, 373] })], [["K75", 371]]);
+    assert.deepEqual(ownedBy(owners, 373), ["H37", "K75"]);
+    assert.deepEqual(ownedBy(owners, 371), ["K75"]);
+    // #373 closes: K75 is #371's alone and its build scores it
+    assert.equal(pruneOwners("app", [371], { stateDir }), 1);
+    assert.deepEqual(readOwners("app", { stateDir }), { K75: { issue: 371, at: "t2" } });
+    assert.equal(excludedByOwners(readOwners("app", { stateDir }), { self: 371, openIssues: [371] }).size, 0);
+    // The latest owner closing first hands the entry to the earlier one still open
+    recordOwners("app", 5, ["Z1"], { stateDir, at: "t3" });
+    recordOwners("app", 6, ["Z1"], { stateDir, at: "t4" });
+    pruneOwners("app", [5, 371], { stateDir });
+    assert.deepEqual(readOwners("app", { stateDir }).Z1, { issue: 5, at: "t4" });
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }

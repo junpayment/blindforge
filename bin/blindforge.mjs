@@ -1447,7 +1447,11 @@ function ownedExclusions(ctx, { merged = null } = {}) {
   try {
     pruneOwners(ctx.app.name, open, { stateDir: STATE_DIR });
   } catch { /* pruning is housekeeping */ }
-  return excludedByOwners(owners, { self: typeof ctx.issue === "number" ? ctx.issue : null, openIssues: open, merged });
+  const out = excludedByOwners(owners, { self: typeof ctx.issue === "number" ? ctx.issue : null, openIssues: open, merged });
+  // This issue's own spec's tests are always its own to score and change, even when another open issue also touched
+  // them (a shared helper): they are what the build is about
+  for (const id of ctx.target?.ids ?? []) out.delete(id);
+  return out;
 }
 
 // ---- Known regressions (bin/test-owners.mjs) ----
