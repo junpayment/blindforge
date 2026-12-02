@@ -1195,14 +1195,14 @@ async function regress(appName, { affected, merged } = {}) {
       }
     }
     if (triage.unresolved && triage.unresolved.length === 0 && notRun.length) {
-      log(`regress: every failure was an outdated test, and they pass after the fix, but ${notRun.length} tests did not run: run regress again`);
+      log(`regress: every failure was an outdated test that passes after the fix, or didn't repeat on a re-run, but ${notRun.length} tests did not run: run regress again`);
       return 1;
     }
     if (triage.unresolved && triage.unresolved.length === 0) {
-      log("regress: every failure was an outdated test, and they pass after the fix");
+      log("regress: every failure was an outdated test that passes after the fix, or didn't repeat on a re-run");
       if (!affected) noteFullRegress(app.name, { passed: true });
       if (issue && !affected) {
-        sh("gh", ["issue", "close", String(issue), "-R", app.repo, "--comment", `${FACTORY_MARK}\n✅ The judge found only outdated tests. They were fixed in the holdout and pass on ${sha}.`]);
+        sh("gh", ["issue", "close", String(issue), "-R", app.repo, "--comment", `${FACTORY_MARK}\n✅ Every failure was an outdated test (fixed in the holdout) or didn't repeat on a re-run. They pass on ${sha}.`]);
       }
       return 0;
     }

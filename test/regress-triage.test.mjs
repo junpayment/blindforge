@@ -199,7 +199,7 @@ function harness(verdicts, { rerun = (ids) => ids.map((id) => ({ id, status: "pa
   };
 }
 
-test("runTriage routes each verdict: tests fixed and re-run, regressions to one issue per spec, spec PR, unsure left", () => {
+test("runTriage routes each verdict: tests fixed and re-run, regressions to one issue per spec, spec PR, unsure re-run", () => {
   const ids = ["A1", "A2", "A3", "C1", "C2", "Z9"];
   const specOf = specsOf(ids, tests, specs);
   const table = {
@@ -214,15 +214,17 @@ test("runTriage routes each verdict: tests fixed and re-run, regressions to one 
   const out = runTriage({ ids, failing: ids, specOf, ...deps, issueContext: { sha: "abc", base: "main", regressIssue: 5 } });
   assert.equal(calls.judge.length, 1);
   assert.deepEqual(calls.fix, [{ ids: ["A1"], n: 1 }]);
-  assert.deepEqual(calls.rerun, [["A1"]]);
+  // The unsure Z9 runs once more with the fixed A1, and passes there: the failure didn't repeat
+  assert.deepEqual(calls.rerun, [["A1", "Z9"]]);
   assert.deepEqual(calls.issues.map((i) => [i.spec, i.ids]), [["specs/001-sign-in.md", ["A2", "A3"]], ["specs/003-history.md", ["C2"]]]);
   assert.equal(calls.issues[0].body.split("\n")[0], "spec: specs/001-sign-in.md");
   assert.deepEqual(calls.specs, [{ ids: ["C1"], n: 1 }]);
   assert.deepEqual(Object.fromEntries(out.issues), { A2: 101, A3: 101, C2: 102 });
   assert.equal(out.testResults.get("A1"), "passes");
-  assert.deepEqual(out.unresolved, ["A2", "A3", "C1", "C2", "Z9"]);
+  assert.deepEqual(out.unresolved, ["A2", "A3", "C1", "C2"]);
   const byId = Object.fromEntries(out.rows.map((r) => [r.id, r]));
   assert.equal(byId.Z9.verdict, "unsure");
+  assert.match(byId.Z9.outcome, /passed on a re-run: the failure didn't repeat/);
   assert.match(byId.C1.outcome, /Spec PR: https:\/\/example.test\/spec\/1/);
 });
 
@@ -564,4 +566,16 @@ test("runTriage: later batches get the implementation causes of earlier ones", (
   assert.deepEqual(calls.judge.map((j) => j.causes), [[], ["the timer does not start"]]);
   assert.equal(calls.issues.length, 1);
   assert.equal(calls.issues[0].ids.length, 20);
+});
+
+test("runTriage: an unsure test that fails again on the re-run stays for a human, with the judge's question", () => {
+  const ids = ["Z9"];
+  const logs = [];
+  const { calls, deps } = harness(() => ({ ids: [{ id: "Z9", verdict: "unsure", question: "which?" }] }),
+    { rerun: (ids) => ids.map((id) => ({ id, status: "failed" })) });
+  const out = runTriage({ ids, specOf: specsOf(ids, tests, specs), ...deps, log: (m) => logs.push(m) });
+  assert.deepEqual(calls.rerun, [["Z9"]]);
+  assert.deepEqual(out.unresolved, ["Z9"]);
+  assert.match(out.rows[0].outcome, /^needs a human: which\?/);
+  assert.ok(logs.includes("regress triage: the unsure tests on a re-run: 0 of 1 pass"));
 });
