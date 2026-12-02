@@ -2973,13 +2973,27 @@ async function preview(appName, ref) {
 
   log(`Starting ${isPr ? `PR #${ref}` : ref} (${head})… (the first run takes a few minutes)`);
   // Ctrl+C only stops following the container logs, then proceeds to cleanup
-  process.on("SIGINT", () => {});
+  let interrupted = false;
+  process.on("SIGINT", () => { interrupted = true; });
   try {
     const up = compose(ctx, ["--profile", "preview", "up", "-d", "--build", "--wait", "preview"]);
     if (up.status !== 0) throw new Error("Failed to start. Check `docker compose logs`");
     log(`Started: http://localhost:${port}  (Ctrl+C to stop)`);
     log("Get login codes from the TEST_MODE test endpoint (no email is sent)");
-    compose(ctx, ["--profile", "preview", "logs", "-f", "--no-log-prefix", "preview"]);
+    // An older compose stops following the logs with "No such container" when another project's container goes away
+    // (builds running alongside remove theirs all the time). That isn't a reason to stop the preview: follow the logs
+    // again while the container is still running, and clean up only on Ctrl+C or when the container itself stopped
+    for (;;) {
+      compose(ctx, ["--profile", "preview", "logs", "-f", "--since", "1s", "--no-log-prefix", "preview"]);
+      // The event loop was blocked while following, so let a pending Ctrl+C reach its handler before deciding
+      await new Promise((r) => setTimeout(r, 200));
+      if (interrupted) break;
+      const ps = compose(ctx, ["--profile", "preview", "ps", "-q", "--status", "running", "preview"], { capture: true });
+      if (!(ps.stdout ?? "").trim()) {
+        log("The preview container stopped");
+        break;
+      }
+    }
   } finally {
     log("Stopping and cleaning up…");
     compose(ctx, ["--profile", "preview", "down"], { capture: true });
