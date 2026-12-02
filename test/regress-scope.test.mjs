@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
   affectedIds, buildScopeIds, fullRegressDue, fullRegressEvery, holdoutTestIds, noteFullRegress, planRegressAfterMerge,
-  preMergeFailures, preMergeFullRegress, readRegressCount, referencedNote, regressMode, regressWorkersArg, runFullRegressIfDue, scopeLabel,
+  preMergeFailures, preMergeFullRegress, readRegressCount, fullRunPassedOn, referencedNote, regressMode, regressWorkersArg, runFullRegressIfDue, scopeLabel,
   scoreReferenced,
 } from "../bin/regress-scope.mjs";
 
@@ -52,7 +52,7 @@ test("a passing full run moves lastPassAt; a failing one and the merges after it
   noteFullRegress("p", { stateDir, at: "2026-01-01T00:00:00Z", passed: true });
   noteFullRegress("p", { stateDir, at: "2026-01-02T00:00:00Z" });
   planRegressAfterMerge({ name: "p", regressAfterMerge: "affected" }, { stateDir });
-  assert.deepEqual(readRegressCount("p", { stateDir }), { mergesSinceFull: 1, lastFullAt: "2026-01-02T00:00:00Z", lastPassAt: "2026-01-01T00:00:00Z" });
+  assert.deepEqual(readRegressCount("p", { stateDir }), { mergesSinceFull: 1, lastFullAt: "2026-01-02T00:00:00Z", lastPassAt: "2026-01-01T00:00:00Z", lastPassShas: null });
 });
 
 test("full mode and off", () => {
@@ -172,4 +172,24 @@ test("preMergeFailures counts failures that aren't excluded and names those outs
   assert.deepEqual(r.failing, ["A1", "A2", "A10", "E2"]);
   assert.deepEqual(r.outside, ["A1", "A2", "A10"]);
   assert.deepEqual(preMergeFailures({ summary: [{ id: "A1", status: "passed" }] }), { failing: [], outside: [] });
+});
+
+test("fullRunPassedOn: true only for the commits of the last full run that passed", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "regress-count-"));
+  try {
+    const shas = { app: "a1", holdout: "h1" };
+    assert.equal(fullRunPassedOn("s", shas, { stateDir }), false);
+    noteFullRegress("s", { stateDir, passed: true, shas });
+    assert.equal(fullRunPassedOn("s", shas, { stateDir }), true);
+    assert.equal(fullRunPassedOn("s", { app: "a2", holdout: "h1" }, { stateDir }), false);
+    assert.equal(fullRunPassedOn("s", { app: "a1", holdout: "h2" }, { stateDir }), false);
+    assert.equal(fullRunPassedOn("s", null, { stateDir }), false);
+    // A failing full run keeps the last pass's commits; a pass without commits clears them
+    noteFullRegress("s", { stateDir, passed: false, shas: { app: "a3", holdout: "h3" } });
+    assert.equal(fullRunPassedOn("s", shas, { stateDir }), true);
+    noteFullRegress("s", { stateDir, passed: true });
+    assert.equal(fullRunPassedOn("s", shas, { stateDir }), false);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });
