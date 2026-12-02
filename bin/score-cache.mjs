@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 
 // Bump when the record's shape or the key's meaning changes. Records of other versions are ignored
-export const SCORE_RECORD_VERSION = 1;
+export const SCORE_RECORD_VERSION = 2; // 2: the key has the merged base commit
 
 export const hashText = (text) => createHash("sha256").update(String(text)).digest("hex");
 
@@ -22,12 +22,15 @@ export function gitTree(dir, { requireClean = false } = {}) {
   }
 }
 
-// Everything that decides the score: the app's code (workspace tree), the hidden tests (holdout tree),
-// which tests run and how (selection), and the spec. null when any part is missing: such a key never matches
-export function scoreKey({ workspaceTree, holdoutTree, selection, specHash }) {
-  if (!workspaceTree || !holdoutTree || !specHash || selection == null) return null;
+// Everything that decides the score: the app's code (workspace tree), the base commit last merged into the branch
+// (baseCommit: a score from before a base merge is never reused after it, even when the merge left the tree as it was,
+// since tests released by an issue that merged meanwhile are then scored), the hidden tests (holdout tree), which tests
+// run and how (selection), and the spec. null when any part is missing: such a key never matches
+export function scoreKey({ workspaceTree, baseCommit, holdoutTree, selection, specHash }) {
+  if (!workspaceTree || !baseCommit || !holdoutTree || !specHash || selection == null) return null;
   return {
     workspaceTree: String(workspaceTree),
+    baseCommit: String(baseCommit),
     holdoutTree: String(holdoutTree),
     selection: typeof selection === "string" ? selection : JSON.stringify(selection),
     specHash: String(specHash),
@@ -36,7 +39,7 @@ export function scoreKey({ workspaceTree, holdoutTree, selection, specHash }) {
 
 export function sameKey(a, b) {
   if (!a || !b) return false;
-  return a.workspaceTree === b.workspaceTree && a.holdoutTree === b.holdoutTree
+  return a.workspaceTree === b.workspaceTree && a.baseCommit === b.baseCommit && a.holdoutTree === b.holdoutTree
     && a.selection === b.selection && a.specHash === b.specHash;
 }
 
@@ -82,6 +85,7 @@ export function decideReuse({ record, key, enabled = true }) {
   if (!reusableResult(record.result)) return { reuse: false, reason: "the earlier score is not reusable" };
   const k = record.key;
   if (k.workspaceTree !== key.workspaceTree) return { reuse: false, reason: "the code changed" };
+  if (k.baseCommit !== key.baseCommit) return { reuse: false, reason: "a newer base branch was merged in" };
   if (k.holdoutTree !== key.holdoutTree) return { reuse: false, reason: "the hidden tests changed" };
   if (k.selection !== key.selection) return { reuse: false, reason: "the test selection changed" };
   if (k.specHash !== key.specHash) return { reuse: false, reason: "the spec changed" };

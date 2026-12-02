@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  conflictedFiles, conflictMarkerLines, diffCheckMarkerFiles, exceptionFiles, judgeResolution, leftoverMarkers, mergeBase, mergeMovingBase,
+  baseMovedLine, conflictedFiles, conflictMarkerLines, decideBaseMerge, diffCheckMarkerFiles, exceptionFiles, judgeResolution, leftoverMarkers, mergeBase, mergeMovingBase,
   shouldResolve, unrelatedChanges,
 } from "../bin/conflicts.mjs";
 
@@ -356,4 +356,46 @@ test("build: a base that did not move is left alone, and the lock is kept", inBu
   assert.deepEqual(res, { ok: true, head: main, resolved: 0 });
   assert.deepEqual(spy.events, ["fetch"]);
   assert.equal(git("rev-parse", "HEAD"), head);
+}));
+
+// ---- Before every attempt and scoring run (mergeBaseBefore) ----
+
+test("decideBaseMerge: merge only when the base moved since the branch last merged it", () => {
+  assert.deepEqual(decideBaseMerge({ merged: "aaa", current: "aaa" }), { merge: false, reason: "the base branch has not moved" });
+  assert.deepEqual(decideBaseMerge({ merged: "aaa", current: "bbb" }), { merge: true, reason: "the base branch moved" });
+  assert.equal(decideBaseMerge({ merged: null, current: "bbb" }).merge, true);
+  assert.equal(decideBaseMerge({ merged: "aaa", current: null }).merge, false);
+});
+
+test("baseMovedLine: says what moved and before what", () => {
+  assert.equal(
+    baseMovedLine("origin/main", "abc1234def", "def5678abc", "attempt 3"),
+    "origin/main moved (abc1234 → def5678): merging it in before attempt 3",
+  );
+});
+
+test("before an attempt: another issue merged meanwhile, so its code is merged in (with the attempt's own log line)", inBuild(async ({ dir, git, from, otherBuildMerges }) => {
+  // Resolve the existing conflict first, as the branch's last merge of the base
+  const first = await mergeMovingBase(dir, "origin/main", {
+    from, fetch: () => git("fetch", "-q", "origin"),
+    resolve: () => writeFileSync(join(dir, "tokens.css"), resolvedTokens),
+  });
+  assert.equal(first.ok, true);
+  const merged = first.head;
+  git("fetch", "-q", "origin");
+  assert.equal(decideBaseMerge({ merged, current: git("rev-parse", "origin/main") }).merge, false);
+
+  // Another issue merges its implementation; the base moved
+  const other = otherBuildMerges("feature-x.txt", "the other issue's behaviour\n");
+  git("fetch", "-q", "origin");
+  assert.equal(decideBaseMerge({ merged, current: git("rev-parse", "origin/main") }).merge, true);
+  const logs = [];
+  const res = await mergeMovingBase(dir, "origin/main", {
+    from: merged, fetch: () => git("fetch", "-q", "origin"), log: (m) => logs.push(m),
+    movedLine: (a, b) => baseMovedLine("origin/main", a, b, "attempt 2"),
+    resolve: () => assert.fail("a clean merge needs no AI"),
+  });
+  assert.deepEqual(res, { ok: true, head: other, resolved: 0 });
+  assert.equal(git("show", "HEAD:feature-x.txt"), "the other issue's behaviour");
+  assert.deepEqual(logs.filter((l) => /moved/.test(l)), [`origin/main moved (${merged.slice(0, 7)} → ${other.slice(0, 7)}): merging it in before attempt 2`]);
 }));

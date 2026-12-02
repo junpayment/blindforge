@@ -50,6 +50,7 @@ export function classify(message) {
   if ((x = m.match(/^attempt (\d+): agent is working/))) return { stage: "attempt", attempt: +x[1], sub: "ai", start: true };
   if ((x = m.match(/^attempt (\d+): scoring the existing implementation/))) return { stage: "attempt", attempt: +x[1], sub: "gates", start: true };
   if ((x = m.match(/^attempt (\d+): re-scoring/))) return { stage: "attempt", attempt: +x[1], sub: "holdout", start: true, rescore: "corrected tests" };
+  if (/^\S+ moved \(\S+ → \S+\): merging it in before /.test(m)) return { stage: "attempt" };
   if (/^main moved while this build ran/.test(m)) return { stage: "attempt", sub: "gates", start: true, rescore: "new main" };
   if (/^gates:/.test(m)) return { sub: "gates" };
   if (/^holdout: acceptance tests/.test(m)) return { sub: "holdout" };
