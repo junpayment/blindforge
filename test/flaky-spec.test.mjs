@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { acceptanceIds, guessSpec, titleIds, withSpecLine } from "../bin/flaky-spec.mjs";
+import { acceptanceIds, guessSpec, issueFromCommit, titleIds, withSpecLine } from "../bin/flaky-spec.mjs";
 
 const spec = (rows, gates = []) => [
   "# Spec", "", "## Acceptance criteria", "", "| ID | Criterion |", "| --- | --- |",
@@ -56,4 +56,23 @@ test("withSpecLine puts the spec line on top, or asks for one", () => {
   assert.equal(withSpecLine("body", { file: "specs/002-timer.md" }), "spec: specs/002-timer.md\n\nbody");
   assert.match(withSpecLine("body", { file: null, why: "no match" }), /^body\n\n.*no match.*`spec: specs\/<file>\.md`/s);
   assert.equal(withSpecLine("spec: specs/001-sign-in.md\n\nbody", { file: "specs/002-timer.md" }), "spec: specs/001-sign-in.md\n\nbody");
+});
+
+test("issueFromCommit: blindforge's issue #n, in the subject or the squashed list, or a Closes line", () => {
+  assert.equal(issueFromCommit("blindforge: issue #7 attempt 1 (#20)"), 7);
+  assert.equal(issueFromCommit("blindforge: add a thing (#21)\n\n* blindforge: issue #9 attempt 1\n* blindforge: issue #9 attempt 2"), 9);
+  assert.equal(issueFromCommit("fix things\n\nCloses #12"), 12);
+  assert.equal(issueFromCommit("chore: tidy (#4)"), null);
+  assert.equal(issueFromCommit(undefined), null);
+});
+
+test("guessSpec: without IDs or a matching name, the spec of the issue whose build added the test file", () => {
+  const specs3 = [
+    { file: "012-notes-and-tags.md", text: "# 012\n\nissue: #42\n\n## 受け入れ条件\n\n| ID | x |\n| --- | --- |\n| R1 | a |\n" },
+    { file: "013-single-tag.md", text: "# 013\n\nissue: #420\n" },
+  ];
+  const t = { title: "e2e/tag-note.spec.ts › saves a tag and a note", file: "e2e/tag-note.spec.ts" };
+  assert.deepEqual(guessSpec({ ...t, addedBy: 42 }, specs3), { file: "specs/012-notes-and-tags.md", why: "the spec of #42, whose build added e2e/tag-note.spec.ts" });
+  assert.equal(guessSpec(t, specs3).file, null);
+  assert.equal(guessSpec({ ...t, addedBy: 99 }, specs3).file, null);
 });

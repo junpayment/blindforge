@@ -27,10 +27,20 @@ const testBase = (file) => (file ?? "").split("/").pop().replace(/\.(spec|test|e
 // The name part of a spec file: 012-countdown.md → countdown
 const specBase = (file) => file.replace(/^\d+-/, "").replace(/\.md$/, "");
 
-// specs: [{ file: "012-x.md", text }]. Returns { file: "specs/012-x.md" | null, why }
+// The issue a commit message names: blindforge's "issue #<n>" (in the subject, or in the list of squashed commits in
+// the body), or a "Closes #<n>" line. null when there is none
+export function issueFromCommit(message) {
+  const m = String(message ?? "").match(/\bissue #(\d+)\b/) ?? String(message ?? "").match(/\b(?:closes|fixes|resolves) #(\d+)\b/i);
+  return m ? Number(m[1]) : null;
+}
+
+// specs: [{ file: "012-x.md", text }]. addedBy: the issue whose build added the test file (from the commit that added
+// it), if known. Returns { file: "specs/012-x.md" | null, why }
 //   1. The IDs in the title that some spec defines, when they all point to one spec
 //   2. Otherwise, the one spec whose name matches the test file's name
-export function guessSpec({ title = "", file }, specs) {
+//   3. Otherwise, the spec of the issue that added the test file (its `issue: #<n>` line): what a person looking at the
+//      file's history would find. An app test without IDs and with a name of its own had no spec before
+export function guessSpec({ title = "", file, addedBy = null }, specs) {
   const owners = new Map();
   for (const s of specs) {
     const { holdoutIds, gateIds } = acceptanceIds(s.text);
@@ -42,6 +52,10 @@ export function guessSpec({ title = "", file }, specs) {
   const base = testBase(file);
   const byName = base ? specs.filter((s) => specBase(s.file) === base).map((s) => s.file) : [];
   if (byName.length === 1) return { file: `specs/${byName[0]}`, why: `named like ${file}` };
+  if (byId.length === 0 && Number.isInteger(addedBy)) {
+    const byIssue = specs.filter((sp) => new RegExp(`^\\s*issue:\\s*#${addedBy}\\b`, "m").test(sp.text)).map((sp) => sp.file);
+    if (byIssue.length === 1) return { file: `specs/${byIssue[0]}`, why: `the spec of #${addedBy}, whose build added ${file}` };
+  }
   const why = byId.length > 1 ? `${ids.join(", ")} are in more than one spec (${byId.join(", ")})` : "no spec defines an ID in the title or matches the file name";
   return { file: null, why };
 }
