@@ -245,7 +245,7 @@ function findChildState(stateDir, app, issue, pid) {
 }
 
 // The parsed state/*.json files and the slot records, for othersAtWork
-function readActivity(stateDir) {
+export function readActivity(stateDir) {
   const read = (f) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return null; } };
   let names = [];
   try { names = readdirSync(stateDir).filter((f) => f.endsWith(".json")); } catch { /* no state yet */ }
