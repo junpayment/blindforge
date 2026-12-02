@@ -4,12 +4,14 @@
 // before it starts and gives it back when it exits. It doesn't matter who started it: `blindforge queue`, a script or
 // a person. With every slot taken, the command waits (stage "waiting-slot" in `blindforge status`).
 //
-//   state/slots/slot-<k>   one file per held slot (k = 0..N-1): { pid, command, app, target, startedAt, n }
+//   state/slots/slot-<k>   one file per held slot (k = 0..N-1): { pid, pidStartedAt, command, app, target, startedAt, n }
 //
 // - A slot is taken by creating its file with O_EXCL, under a short lock (state/slots/.lock), so two processes never
 //   take the same one, and a slot left by a dead process is removed (reaped) without racing a new holder.
-// - A slot whose pid is gone (killed, crashed) is reaped by the next process that looks, so a build stopped by a
-//   signal frees its slot too. A normal exit or an error removes the file right away (process "exit").
+// - A slot whose process is gone (killed, crashed) is reaped by the next process that looks, so a build stopped by a
+//   signal frees its slot too. "Gone" means its pid is free or now belongs to another process (one started at another
+//   time than the slot's pidStartedAt; see bin/liveness.mjs). A normal exit or an error removes the file right away
+//   (process "exit").
 // - N: the app's `maxParallelBuilds`, otherwise floor(Docker MemTotal / memoryPerBuildGB) as the queue computes it,
 //   and at least 1. The slots are shared by every app (there is one Docker VM); when apps disagree, a process uses the
 //   smallest N among its own and the ones recorded by the current holders.
@@ -44,6 +46,7 @@
 
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { isSameProcessAlive, ownStartedAt, pidAlive } from "./liveness.mjs";
 import { spawnLimited } from "./stall.mjs";
 
 export const DEFAULT_MEMORY_PER_BUILD_GB = 4;
@@ -89,15 +92,13 @@ export function slotCount(app, memTotal = dockerMemTotal) {
   return Math.max(1, Math.floor(memTotal() / 1024 ** 3 / memoryPerBuildGB(app)));
 }
 
-export function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === "EPERM";
-  }
-}
+export { pidAlive };
+
+// The default liveness check of a record: alive(pid, record). The pid alone isn't enough (pids get reused, see
+// bin/liveness.mjs), so it checks the record's pidStartedAt too. Injected `alive` functions get the same two arguments
+export const recordAlive = (pid, record) => isSameProcessAlive({ ...(record ?? {}), pid });
+// The start time to record for a pid: known only for this process
+const startOf = (pid) => (pid === process.pid ? ownStartedAt() : undefined);
 
 // Which semaphore a file belongs to: build slots are slot-<k>, heavy slots heavy-<k>
 export const BUILD_PREFIX = "slot";
@@ -134,13 +135,13 @@ const kindOf = (prefix) => (prefix === HEAVY_PREFIX ? "heavy" : "build");
 const TICKET_RE = /^(\d+)-(\d+)-([a-z]+)\.json$/;
 
 // Join the line: a ticket file named so that names sort oldest first. Returns { file, pid, kind, since }
-export function registerTicket(dir, { prefix = BUILD_PREFIX, info = {}, pid = process.pid, now = Date.now } = {}) {
+export function registerTicket(dir, { prefix = BUILD_PREFIX, info = {}, pid = process.pid, pidStartedAt = startOf(pid), now = Date.now } = {}) {
   const wdir = join(dir, WAITING_DIR);
   mkdirSync(wdir, { recursive: true });
   const kind = kindOf(prefix);
   const at = now();
   const file = join(wdir, `${String(at).padStart(15, "0")}-${String(pid).padStart(10, "0")}-${kind}.json`);
-  const record = { ...info, pid, kind, since: new Date(at).toISOString() };
+  const record = { ...info, pid, ...(pidStartedAt ? { pidStartedAt } : {}), kind, since: new Date(at).toISOString() };
   writeFileSync(file, JSON.stringify(record, null, 2));
   return { file, pid, kind, since: record.since };
 }
@@ -149,8 +150,9 @@ export function removeTicket(ticket) {
   if (ticket?.file) rmSync(ticket.file, { force: true });
 }
 
-// The tickets of one kind, oldest first: [{ file, name, pid, kind, at, alive }]. Reads only the file names
-export function listTickets(dir, { prefix = BUILD_PREFIX, alive = pidAlive } = {}) {
+// The tickets of one kind, oldest first: [{ file, name, pid, kind, at, alive }]. The order comes from the file names;
+// alive from the ticket's record (its pidStartedAt), so a ticket whose pid was reused by another process counts as gone
+export function listTickets(dir, { prefix = BUILD_PREFIX, alive = recordAlive } = {}) {
   let names = [];
   try {
     names = readdirSync(join(dir, WAITING_DIR));
@@ -162,11 +164,14 @@ export function listTickets(dir, { prefix = BUILD_PREFIX, alive = pidAlive } = {
     .map((name) => { const m = name.match(TICKET_RE); return m && m[3] === kind ? { name, at: Number(m[1]), pid: Number(m[2]), kind } : null; })
     .filter(Boolean)
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    .map((t) => ({ ...t, file: join(dir, WAITING_DIR, t.name), alive: alive(t.pid) }));
+    .map((t) => {
+      const file = join(dir, WAITING_DIR, t.name);
+      return { ...t, file, alive: alive(t.pid, readJson(file) ?? { pid: t.pid }) };
+    });
 }
 
 // Remove the tickets whose process is gone; returns the live ones, oldest first
-export function pruneTickets(dir, { prefix = BUILD_PREFIX, alive = pidAlive } = {}) {
+export function pruneTickets(dir, { prefix = BUILD_PREFIX, alive = recordAlive } = {}) {
   const live = [];
   for (const t of listTickets(dir, { prefix, alive })) {
     if (t.alive) live.push(t);
@@ -197,15 +202,17 @@ export function describeHolders(holders) {
 function lock(dir, { pid, alive, now }) {
   const file = join(dir, LOCK);
   try {
-    writeFileSync(file, String(pid), { flag: "wx" });
+    writeFileSync(file, JSON.stringify({ pid, ...(startOf(pid) ? { pidStartedAt: startOf(pid) } : {}) }), { flag: "wx" });
     return true;
   } catch (e) {
     if (e.code !== "EEXIST") throw e;
   }
   // Left over from a process that died holding it?
-  const owner = Number(readJson(file));
+  const raw = readJson(file); // { pid, pidStartedAt }, or a bare pid from older versions
+  const rec = typeof raw === "number" ? { pid: raw } : raw;
+  const owner = Number(rec?.pid);
   let stale = false;
-  if (owner > 0) stale = !alive(owner);
+  if (owner > 0) stale = !alive(owner, rec);
   else {
     try {
       stale = now() - statSync(file).mtimeMs > STALE_LOCK_MS;
@@ -223,7 +230,7 @@ function reapLocked(dir, { alive, now, prefix }) {
   const reaped = [];
   for (const s of listSlots(dir, { prefix })) {
     let dead;
-    if (s.holder) dead = !alive(s.holder.pid);
+    if (s.holder) dead = !alive(s.holder.pid, s.holder);
     else {
       try {
         dead = now() - statSync(s.file).mtimeMs > STALE_LOCK_MS;
@@ -246,7 +253,7 @@ function reapLocked(dir, { alive, now, prefix }) {
 // ticket: this process's place in line (registerTicket). It takes a slot only while fewer live tickets are older than
 // its own than there are free slots; without one, every ticket counts as older. A result without a slot carries
 // { position, waiters }: where it stands in line
-export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAlive, now = Date.now, prefix = BUILD_PREFIX, ticket = null } = {}) {
+export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = recordAlive, now = Date.now, prefix = BUILD_PREFIX, ticket = null } = {}) {
   if (!(Number.isInteger(n) && n >= 1)) throw new Error(`slot count must be a whole number of 1 or more (got ${n})`);
   mkdirSync(dir, { recursive: true });
   if (!lock(dir, { pid, alive, now })) return { slot: null, busy: true, held: listSlots(dir, { prefix }).map((s) => s.holder).filter(Boolean), n, reaped: [] };
@@ -256,14 +263,15 @@ export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAl
     // The smallest N among this process and the current holders (apps may disagree)
     const limit = Math.min(n, ...held.map((s) => s.holder?.n).filter((x) => Number.isInteger(x) && x >= 1));
     const holders = held.map((s) => s.holder).filter(Boolean);
-    const line = ticketPosition(pruneTickets(dir, { prefix, alive: (p) => p === pid || alive(p) }), ticket);
+    const line = ticketPosition(pruneTickets(dir, { prefix, alive: (p, rec) => p === pid || alive(p, rec) }), ticket);
     const wait = { slot: null, held: holders, n: limit, reaped, position: line.position, waiters: line.waiters };
     if (held.length >= limit) return wait;
     if (line.ahead >= limit - held.length) return wait; // older waiters get the free slots first
     const taken = new Set(held.map((s) => s.k));
     for (let k = 0; ; k++) {
       if (taken.has(k)) continue;
-      const record = { ...info, pid, n, startedAt: new Date(now()).toISOString() };
+      const pidStartedAt = startOf(pid);
+      const record = { ...info, pid, ...(pidStartedAt ? { pidStartedAt } : {}), n, startedAt: new Date(now()).toISOString() };
       try {
         writeFileSync(slotFile(dir, k, prefix), JSON.stringify(record, null, 2), { flag: "wx" });
       } catch (e) {
@@ -308,7 +316,7 @@ function keep(slot, pid) {
 //            step (spawnSync) returns. A process killed by a signal leaves its file, and the next process reaps it
 export async function acquireSlot(dir, {
   n, info, pollMs = 10_000, remindMs = 5 * 60_000, onWait = () => {}, signals = true,
-  pid = process.pid, alive = pidAlive, now = Date.now, prefix = BUILD_PREFIX,
+  pid = process.pid, alive = recordAlive, now = Date.now, prefix = BUILD_PREFIX,
 } = {}) {
   const started = now();
   let lastNote = null;
@@ -345,7 +353,7 @@ export async function acquireSlot(dir, {
 // as usual; a slot left behind by a killed process is reaped by the next process that looks
 export function acquireSlotSync(dir, {
   n, info, pollMs = 10_000, remindMs = 5 * 60_000, onWait = () => {},
-  pid = process.pid, alive = pidAlive, now = Date.now, prefix = BUILD_PREFIX,
+  pid = process.pid, alive = recordAlive, now = Date.now, prefix = BUILD_PREFIX,
 } = {}) {
   const started = now();
   let lastNote = null;

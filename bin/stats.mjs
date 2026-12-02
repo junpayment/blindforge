@@ -5,6 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import { isSameProcessAlive } from "./liveness.mjs";
 
 const DAY = 24 * 3600_000;
 // Commands that work on an issue's implementation. spec only drafts a spec, so it doesn't start the clock
@@ -109,10 +110,13 @@ export function parseRun(raw) {
     issue: ISSUE_COMMANDS.has(raw?.command) && /^\d+$/.test(target) ? target : null,
     startedAt: ms(raw?.startedAt) ?? ms(events[0]?.at),
     finishedAt, done: raw?.stage === "done" || finishedAt !== null, result: raw?.result ?? null,
+    abandoned: false,
     attempts: [], phases: [], judges: [], humanStops: [], incidents: [], mergedAt: null, stopped: null, extensions: 0, regress: [],
     slotWaitMs: waitMs(raw?.slotWaitMs), heavyWaitMs: waitMs(raw?.heavyWaitMs), agentE2e: agentE2eOf(raw?.agentE2e),
     commit: typeof raw?.blindforgeCommit === "string" && raw.blindforgeCommit ? raw.blindforgeCommit : null,
   };
+  // Killed hard: no result, and its process is gone (readRuns marks it; see bin/liveness.mjs)
+  run.abandoned = !run.done && !run.result && raw?.abandoned === true;
   let phase = null;
   let attempt = null;
   let infraStop = false; // "Stopped on an infrastructure failure" came just before the error
@@ -183,8 +187,9 @@ export function parseRun(raw) {
   return run;
 }
 
-// state dir → raw run files (unreadable ones skipped)
-export function readRuns(dir) {
+// state dir → raw run files (unreadable ones skipped). A run without a result whose process is gone (its pid is free or
+// now belongs to another process) gets abandoned: true; the file itself is left as it is. alive: injectable for tests
+export function readRuns(dir, { alive = isSameProcessAlive } = {}) {
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((f) => f.endsWith(".json"))
@@ -195,7 +200,8 @@ export function readRuns(dir) {
         return null;
       }
     })
-    .filter((r) => r && Array.isArray(r.events));
+    .filter((r) => r && Array.isArray(r.events))
+    .map((r) => (!r.result && !r.finishedAt && r.stage !== "done" && !alive(r) ? { ...r, abandoned: true } : r));
 }
 
 export const median = (xs) => {
@@ -313,7 +319,11 @@ export function computeStats(rawRuns, { app, since, until = null, now = Date.now
 
   return {
     app, since: new Date(since).toISOString(), until: new Date(end).toISOString(), now: new Date(now).toISOString(),
-    runs: { total: windowRuns.length, unfinished: windowRuns.filter((r) => !r.done).length },
+    runs: {
+      total: windowRuns.length,
+      unfinished: windowRuns.filter((r) => !r.done && !r.abandoned).length,
+      abandoned: windowRuns.filter((r) => r.abandoned).length,
+    },
     ...(side ? { straddling } : {}),
     leadTime: { merged: merged.length, open: open.length, medianMs: median(leads), p90Ms: percentile(leads, 90) },
     firstPass: { merged: merged.length, firstPass: merged.filter((i) => i.firstPass).length, rate: share(merged.filter((i) => i.firstPass).length, merged.length) },
@@ -368,7 +378,7 @@ export function renderStats(s) {
   const rows = [];
   const row = (label, value) => rows.push(`  ${pad(label, 24)} ${value}`);
   const head = (t) => rows.push(`\n${t}`);
-  rows.push(`blindforge stats ${s.app}  ${localTime(s.since)} 〜 ${localTime(s.until ?? s.now)}  (runs ${s.runs.total}${s.runs.unfinished ? `, 途中 ${s.runs.unfinished}` : ""})`);
+  rows.push(`blindforge stats ${s.app}  ${localTime(s.since)} 〜 ${localTime(s.until ?? s.now)}  (runs ${s.runs.total}${s.runs.unfinished ? `, 途中 ${s.runs.unfinished}` : ""}${s.runs.abandoned ? `, 放棄 ${s.runs.abandoned}` : ""})`);
   head("1. リードタイム（最初の run → マージ）");
   row("マージ / 未マージ", `${s.leadTime.merged} / ${s.leadTime.open}`);
   row("中央値 / p90", `${dur(s.leadTime.medianMs)} / ${dur(s.leadTime.p90Ms)}`);

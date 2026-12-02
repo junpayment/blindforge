@@ -77,6 +77,7 @@ import { blindforgeCommit } from "./stats.mjs";
 import {
   acquireSlot, acquireSlotSync, describeHolders, HEAVY_PREFIX, heavyCount, heavyDisabled, SLOT_COMMANDS, slotCount, slotsDisabled,
 } from "./slots.mjs";
+import { isSameProcessAlive, ownStartedAt } from "./liveness.mjs";
 import { checkDocker, dockerFailed, keepAwake, spawnLimited, stallMinutes, STALL_SCRIPT, stopped, stopReason, timedOut, timeouts, waitForDocker, watchEnv } from "./stall.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -91,7 +92,7 @@ function startStatus(command, app, target) {
   const startedAt = new Date().toISOString();
   current = {
     file: join(STATE_DIR, `${app.name}-${command}-${target}-${startedAt.replace(/[:.]/g, "-")}.json`),
-    command, app: app.name, target: String(target), pid: process.pid,
+    command, app: app.name, target: String(target), pid: process.pid, pidStartedAt: ownStartedAt(),
     startedAt, stage: "preparing", attempt: 0, maxAttempts: app.maxAttempts, events: [],
   };
   // Which blindforge ran it, so blindforge stats --compare <commit> can tell runs before and after a change
@@ -1708,15 +1709,6 @@ function reuseScore(ctx) {
 const heldLocks = new Set();
 process.on("exit", () => { for (const f of heldLocks) rmSync(f, { force: true }); });
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === "EPERM";
-  }
-}
-
 async function acquireMergeLock(ctx) {
   if (ctx.lock) return;
   mkdirSync(STATE_DIR, { recursive: true });
@@ -1724,7 +1716,7 @@ async function acquireMergeLock(ctx) {
   let announced = false;
   for (;;) {
     try {
-      writeFileSync(file, JSON.stringify({ pid: process.pid, issue: ctx.issue, at: new Date().toISOString() }), { flag: "wx" });
+      writeFileSync(file, JSON.stringify({ pid: process.pid, pidStartedAt: ownStartedAt(), issue: ctx.issue, at: new Date().toISOString() }), { flag: "wx" });
       ctx.lock = file;
       heldLocks.add(file);
       return;
@@ -1740,8 +1732,8 @@ async function acquireMergeLock(ctx) {
         if (Date.now() - statSync(file).mtimeMs > 60_000) rmSync(file, { force: true });
       } catch { /* already gone */ }
     }
-    if (holder && !pidAlive(holder.pid)) {
-      rmSync(file, { force: true }); // its process is gone
+    if (holder && !isSameProcessAlive(holder)) {
+      rmSync(file, { force: true }); // its process is gone (or its pid now belongs to another process)
       continue;
     }
     if (!announced && holder) {

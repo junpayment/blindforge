@@ -234,7 +234,7 @@ test("computeStats: lead time, first pass, attempts, wasted attempts by cause, p
   assert.deepEqual(s.humanWait.byKind, { draft: 1, approval: 1 });
 
   assert.deepEqual(s.stoppedByInfra, { runs: 1, infra: 1, stall: 0 });
-  assert.deepEqual(s.runs, { total: 6, unfinished: 1 });
+  assert.deepEqual(s.runs, { total: 6, unfinished: 1, abandoned: 0 });
 });
 
 test("computeStats: gh's closedAt counts as the merge and ends the wait", () => {
@@ -282,6 +282,15 @@ test("renderStats prints every KPI; parseArgs; statsMain reads a state dir and p
     writeFileSync(join(dir, "broken.json"), "{");
     writeFileSync(join(dir, "flaky.jsonl"), "{}\n");
     assert.equal(readRuns(dir).length, ALL.length);
+    // A run without a result whose process is gone counts as abandoned, not unfinished; the file is left alone
+    const unfinished = readRuns(dir, { alive: () => false }).filter((r) => r.abandoned);
+    assert.ok(unfinished.length >= 1);
+    assert.ok(unfinished.every((r) => !r.result && !r.finishedAt));
+    assert.equal(readRuns(dir, { alive: () => true }).filter((r) => r.abandoned).length, 0);
+    const s = computeStats(readRuns(dir, { alive: () => false }), { app: "sample-app", since: Date.parse(iso(0)), now: NOW });
+    assert.equal(s.runs.unfinished, 0);
+    assert.ok(s.runs.abandoned >= 1);
+    assert.match(renderStats(s), /放棄 \d+/);
     let printed = "";
     const code = statsMain("/nonexistent", ["sample-app", "--since", iso(0), "--json", "--state-dir", dir], { now: NOW, out: (s) => (printed = s) });
     assert.equal(code, 0);

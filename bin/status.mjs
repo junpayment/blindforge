@@ -11,6 +11,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { isSameProcessAlive } from "./liveness.mjs";
 import { listApps, NetMonitor, renderNetwork } from "./network.mjs";
 import { progressLabel, readProgress, renderProgress } from "./holdout-progress.mjs";
 import {
@@ -43,14 +44,9 @@ const duration = (from, to = Date.now()) => {
 };
 const clock = (iso) => new Date(iso).toLocaleTimeString("en-US", { hour12: false });
 
-const alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
+// Is the process that wrote a run / queue file still running? Not just its pid: a pid reused by another process (a
+// build killed hard, then the OS handed its pid on) counts as gone, so the run shows as interrupted (bin/liveness.mjs)
+const alive = (record) => isSameProcessAlive(record);
 
 function readStates(root) {
   const dir = join(root, "state");
@@ -72,7 +68,7 @@ function readRuns(states) {
     .filter((s) => !isQueue(s) && s.startedAt)
     .map((s) => {
       try {
-        s.running = !s.result && alive(s.pid);
+        s.running = !s.result && alive(s);
         if (!s.result && !s.running) s.result = "interrupted";
         return s;
       } catch {
@@ -151,7 +147,7 @@ function readFlaky(root) {
 // Queues (blindforge queue) that still have work, or ran in the last hour
 function readQueues(states) {
   return states.filter(isQueue)
-    .map((q) => ({ ...q, alive: alive(q.pid) }))
+    .map((q) => ({ ...q, alive: alive(q) }))
     .filter((q) => q.alive || q.items.some((x) => x.status === "waiting" || x.status === "running") ||
       Date.now() - new Date(q.startedAt).getTime() < 3600_000)
     .sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
