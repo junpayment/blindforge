@@ -296,6 +296,19 @@ export function retryDecision(failures, changedFiles, confirmedReal = new Map())
   return { retry: false, known, why };
 }
 
+// The command for re-running only the failed e2e tests (gatesRerunCommand, with {tests} for their `file:line`s), or
+// null to re-run the whole gates: no template, a template without {tests}, or a unit test among the failures (the unit
+// tests then have to run again too). The lint, typecheck and unit tests came before e2e and passed, so only the
+// failed e2e tests are left to tell a flaky failure from a real one
+export function rerunCommand(template, failures) {
+  if (typeof template !== "string" || !template.includes("{tests}")) return null;
+  const { e2e = [], unit = [] } = failures ?? {};
+  if (!e2e.length || unit.length) return null;
+  const quote = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
+  const tests = [...new Set(e2e.map((t) => `${t.file}:${t.line}`))].map(quote).join(" ");
+  return template.split("{tests}").join(tests);
+}
+
 // The keys of the tests that failed in the first run of the gates and again on the re-run
 export function failedTwice(first, second) {
   const again = new Set(allFailed(second).map(testKey));

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   allUnrelated, failedTwice, flakyItem, gatesFeedback, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures,
-  parsePlaywrightFailures, parseTestLine, parseUnitFailures, retryable, retryDecision, serializeConfirmedReal, stripAnsi, testKey,
+  parsePlaywrightFailures, parseTestLine, parseUnitFailures, retryable, retryDecision, rerunCommand, serializeConfirmedReal, stripAnsi, testKey,
 } from "../bin/gates-flaky.mjs";
 
 const red = (s) => `\x1b[31m${s}\x1b[39m`;
@@ -333,4 +333,18 @@ test("confirmedReal survives a resume as JSON, marked as from an earlier run", (
   assert.equal(parseConfirmedReal("{not json").size, 0);
   assert.equal(parseConfirmedReal(JSON.stringify({ version: 2, tests: { a: { attempt: 1 } } })).size, 0);
   assert.equal(parseConfirmedReal(JSON.stringify({ version: 1, tests: { a: { attempt: "x" } } })).size, 0);
+});
+
+test("rerunCommand: only the failed e2e tests, quoted, when the template has {tests} and no unit test failed", () => {
+  const e2e = [
+    { project: null, file: "e2e/a.spec.ts", line: 12, title: "one" },
+    { project: null, file: "e2e/a.spec.ts", line: 12, title: "one" },
+    { project: null, file: "e2e/it's.spec.ts", line: 3, title: "two" },
+  ];
+  assert.equal(rerunCommand("pnpm e2e {tests}", { e2e, unit: [] }), "pnpm e2e 'e2e/a.spec.ts:12' 'e2e/it'\\''s.spec.ts:3'");
+  // No template, a template without {tests}, a unit test among the failures, or no e2e failure: the whole gates
+  assert.equal(rerunCommand(undefined, { e2e, unit: [] }), null);
+  assert.equal(rerunCommand("pnpm e2e", { e2e, unit: [] }), null);
+  assert.equal(rerunCommand("pnpm e2e {tests}", { e2e, unit: [{ file: "x.test.ts", title: "t", timeout: true }] }), null);
+  assert.equal(rerunCommand("pnpm e2e {tests}", { e2e: [], unit: [] }), null);
 });
