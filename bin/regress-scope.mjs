@@ -100,6 +100,17 @@ export function fullRegressDue(app, { stateDir = DEFAULT_STATE_DIR } = {}) {
   return readRegressCount(app.name, { stateDir }).mergesSinceFull > 0;
 }
 
+// The plan for the regression run after a merge, given what else is at work: a full run that is due while other builds
+// or runs of the app are working is put off (the affected tests run now). It loads the machine for half an hour and is
+// slowed down by them in turn (seen: 46 minutes beside one build, 26-31 alone). The merge stays counted, so the end of
+// a queue, the next merge on an idle machine or `blindforge regress` runs it. busy: what is at work (queues don't count:
+// a queue only starts builds, which count themselves). Returns { plan, putOff }
+export function regressPlanNow(plan, busy = []) {
+  const working = busy.filter((o) => o.command !== "queue");
+  if (plan !== "full" || !working.length) return { plan, putOff: false };
+  return { plan: "affected", putOff: true };
+}
+
 // For the end of a queue: run the full regression if it is due. runRegress(appName) runs the full `regress`
 // (which resets the count) and resolves to its exit code. Resolves to null when nothing was due
 export async function runFullRegressIfDue(app, runRegress, { stateDir = DEFAULT_STATE_DIR, log = () => {} } = {}) {

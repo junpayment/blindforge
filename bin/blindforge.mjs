@@ -55,7 +55,7 @@ import {
   describeFailure, failedTwice, flakyItem, rerunCommand, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
 } from "./gates-flaky.mjs";
 import {
-  affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, preMergeFailures, preMergeFullRegress, readRegressCount,
+  affectedIds, buildScopeIds, holdoutTestIds, noteFullRegress, planRegressAfterMerge, regressPlanNow, preMergeFailures, preMergeFullRegress, readRegressCount,
   referencedNote, regressWorkersArg, scopeLabel, scoreReferenced,
 } from "./regress-scope.mjs";
 import {
@@ -2558,10 +2558,21 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = 
   mergePr(url);
   log(`Merged: ${url}`);
   // Counted under the merge lock, so builds side by side don't lose a merge
-  const regressPlan = planRegressAfterMerge(ctx.app);
+  const planned = planRegressAfterMerge(ctx.app);
   const code = await deploy(ctx.app.name);
   // The next build may merge now. The regression run below doesn't need the lock (it has its own names)
   releaseMergeLock(ctx);
+  let regressPlan = planned;
+  if (planned === "full" && ctx.app.deferFullRegressWhenBusy !== false) {
+    const { othersAtWork, readActivity } = await import("./queue.mjs");
+    const { states, slotHolders } = readActivity(STATE_DIR);
+    const busy = othersAtWork({ app: ctx.app.name, selfPid: process.pid, states, slotHolders });
+    const now = regressPlanNow(planned, busy);
+    regressPlan = now.plan;
+    if (now.putOff) {
+      log(`regressAfterMerge: a full run is due, but other work on ${ctx.app.name} is running (${busy.filter((o) => o.command !== "queue").map((o) => `${o.command} ${o.target}`).join(", ")}); running the affected tests now and leaving the full run to an idle moment (the end of a queue, or blindforge regress)`);
+    }
+  }
   if (code === 0 && regressPlan) {
     // A build scores only this spec's tests and @golden. Check that the merge didn't break any other spec's tests
     // ("affected": only the tests this spec touches, with every fullRegressEvery-th merge running everything)

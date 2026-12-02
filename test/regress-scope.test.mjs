@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   affectedIds, buildScopeIds, fullRegressDue, fullRegressEvery, holdoutTestIds, noteFullRegress, planRegressAfterMerge,
-  preMergeFailures, preMergeFullRegress, readRegressCount, fullRunPassedOn, referencedNote, regressMode, regressWorkersArg, runFullRegressIfDue, scopeLabel,
+  preMergeFailures, preMergeFullRegress, readRegressCount, fullRunPassedOn, regressPlanNow, referencedNote, regressMode, regressWorkersArg, runFullRegressIfDue, scopeLabel,
   scoreReferenced,
 } from "../bin/regress-scope.mjs";
 
@@ -192,4 +192,12 @@ test("fullRunPassedOn: true only for the commits of the last full run that passe
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test("regressPlanNow: a due full run is put off while other builds or runs work; queues alone don't count", () => {
+  assert.deepEqual(regressPlanNow("full", []), { plan: "full", putOff: false });
+  assert.deepEqual(regressPlanNow("full", [{ command: "queue", pid: 1 }]), { plan: "full", putOff: false });
+  assert.deepEqual(regressPlanNow("full", [{ command: "build", pid: 2, target: "7" }]), { plan: "affected", putOff: true });
+  assert.deepEqual(regressPlanNow("affected", [{ command: "build", pid: 2 }]), { plan: "affected", putOff: false });
+  assert.deepEqual(regressPlanNow(null, [{ command: "build", pid: 2 }]), { plan: null, putOff: false });
 });
