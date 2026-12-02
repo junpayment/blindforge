@@ -1,6 +1,7 @@
 // blindforge queue: build several issues of one app in order, up to N at once, without a human starting each one
 //
 //   blindforge queue <app> <issue>... [--parallel N] [--regress-at-end] [--dry-run]
+//   blindforge queue <app> --regress-at-end   (no issues: just the full regression, once nothing else of the app is at work)
 //
 // - Each issue runs as its own `blindforge build <app> <issue>` child process (detached from the terminal,
 //   output in reports/<app>/queue-<runId>/<issue>.log). Merges still go one at a time through the per-app merge lock.
@@ -67,7 +68,8 @@ export function parseArgs(argv) {
     else if (out.app === undefined) out.app = a;
     else out.issues.push(a.replace(/^#/, ""));
   }
-  if (!out.app || out.issues.length === 0) throw new Error("give an app and at least one issue");
+  // No issues with --regress-at-end: only wait until nothing else of the app is at work, then run the full regression
+  if (!out.app || (out.issues.length === 0 && !out.regressAtEnd)) throw new Error("give an app and at least one issue (or none with --regress-at-end)");
   if (!Number.isInteger(out.parallel) || out.parallel < 1) throw new Error("--parallel takes a whole number of 1 or more");
   for (const n of out.issues) if (!/^\d+$/.test(n)) throw new Error(`not an issue number: ${n}`);
   const seen = new Set();
@@ -427,7 +429,8 @@ export async function queueMain(root, argv, { loadApp }) {
   };
   const item = (n) => q.items.find((it) => it.issue === n);
 
-  log(`queue: ${opts.issues.map((n) => `#${n}`).join(" ")} (${cap.effective} at a time${cap.cappedByMemory ? `, capped by Docker memory ${cap.memGB.toFixed(1)} GB` : ""})`);
+  if (opts.issues.length) log(`queue: ${opts.issues.map((n) => `#${n}`).join(" ")} (${cap.effective} at a time${cap.cappedByMemory ? `, capped by Docker memory ${cap.memGB.toFixed(1)} GB` : ""})`);
+  else log("queue: no issues; waiting for the other work on the app to finish, then running the full regression");
   for (const n of opts.issues) if (deps[n].length) log(`#${n} depends on ${deps[n].map((d) => `#${d}`).join(", ")}`);
 
   // Ctrl+C / SIGTERM: stop launching; the running builds carry on (they are in their own process group)
