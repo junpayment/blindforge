@@ -373,6 +373,60 @@ export function localTime(isoStr) {
   return d.getHours() || d.getMinutes() ? `${day} ${p(d.getHours())}:${p(d.getMinutes())}` : day;
 }
 
+// One row per local day (or week, from Monday): how the issue runs went over time, to see a change take effect.
+//   runs: build / resume runs that started that day; ok: of the finished ones, how many ended ok (failed, error and
+//   abandoned are the rest); runMs: a finished run's time minus its slot waits; fullRegressMs: full regression runs
+//   that weren't cut short. merged / leadMs: issues merged that day (as in KPI 1)
+export function bucketStarts(since, until, step) {
+  const d = new Date(since);
+  d.setHours(0, 0, 0, 0);
+  if (step === "week") d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  const starts = [];
+  while (d.getTime() <= until) {
+    starts.push(d.getTime());
+    d.setDate(d.getDate() + (step === "week" ? 7 : 1));
+  }
+  return starts;
+}
+
+export function computeSeries(rawRuns, { app, since, until = null, now = Date.now(), issueInfo = new Map(), step = "day" } = {}) {
+  const end = until ?? now;
+  const runs = rawRuns.filter((r) => r?.app === app).map((raw) => ({ ...parseRun(raw), result: raw.result ?? null }));
+  const starts = bucketStarts(since, end, step);
+  const rows = starts.map((start, i) => {
+    const stop = Math.min((starts[i + 1] ?? Infinity) - 1, end);
+    const lo = Math.max(start, since);
+    const inB = (t) => t !== null && t >= lo && t <= stop;
+    const issueRuns = runs.filter((r) => r.issue && inB(r.startedAt));
+    const finished = issueRuns.filter((r) => r.done || r.abandoned);
+    const ok = finished.filter((r) => r.result === "ok").length;
+    const runMs = finished.filter((r) => r.done && r.finishedAt !== null).map((r) => r.finishedAt - r.startedAt - r.slotWaitMs - r.heavyWaitMs);
+    const full = runs.flatMap((r) => r.regress).filter((x) => x.scope === "full" && x.end !== null && !x.cut && inB(x.start)).map((x) => x.end - x.start - x.waitMs);
+    const k = computeStats(rawRuns, { app, since: lo, until: stop, now, issueInfo });
+    return {
+      start: new Date(start).toISOString(),
+      runs: issueRuns.length, finished: finished.length, ok, okRate: share(ok, finished.length),
+      runMedianMs: median(runMs), runP90Ms: percentile(runMs, 90),
+      wastedRate: k.wastedAttempts.rate, stoppedByInfra: k.stoppedByInfra.runs,
+      merged: k.leadTime.merged, leadMedianMs: k.leadTime.medianMs,
+      fullRegress: full.length, fullRegressMedianMs: median(full),
+    };
+  });
+  return { app, step, since: new Date(since).toISOString(), until: new Date(end).toISOString(), rows };
+}
+
+export function renderSeries(s) {
+  const head = ["", "runs", "ok", "run p50", "run p90", "無駄な試行", "インフラ", "マージ", "リード p50", "全件 regress"];
+  const cells = s.rows.map((r) => [
+    localTime(r.start).slice(5), String(r.runs), r.finished ? `${pct(r.okRate)} (${r.ok}/${r.finished})` : "-",
+    dur(r.runMedianMs), dur(r.runP90Ms), pct(r.wastedRate), String(r.stoppedByInfra), String(r.merged), dur(r.leadMedianMs),
+    r.fullRegress ? `${dur(r.fullRegressMedianMs)} (${r.fullRegress})` : "-",
+  ]);
+  const w = head.map((h, i) => Math.max(width(h), ...cells.map((c) => width(c[i]))));
+  const line = (c) => "  " + c.map((x, i) => pad(x, w[i])).join("  ").trimEnd();
+  return [`blindforge stats ${s.app} --by ${s.step}（${localTime(s.since)} 〜 ${localTime(s.until)}、${s.step === "week" ? "月曜はじまりの週" : "日"}ごと）`, line(head), ...cells.map(line)].join("\n");
+}
+
 // The human-readable table (narrow: fits in ~70 columns)
 export function renderStats(s) {
   const rows = [];
@@ -581,8 +635,8 @@ export function parseArgs(args, now = Date.now()) {
   // windowGiven: --since or --until was given (the SLOs then use the same window instead of their own)
   // gh: null until decided. --slo turns it on unless --no-gh: without the close times, issues merged by hand look like
   // people still waiting, and the human-wait and lead-time SLOs come out far worse than they are
-  const opts = { app: null, since: now - 7 * DAY, until: null, compare: null, json: false, gh: null, stateDir: null, slo: false, check: false, windowGiven: false };
-  const valued = ["--since", "--until", "--compare", "--state-dir"];
+  const opts = { app: null, since: now - 7 * DAY, until: null, compare: null, json: false, gh: null, stateDir: null, slo: false, check: false, windowGiven: false, by: null };
+  const valued = ["--since", "--until", "--compare", "--state-dir", "--by"];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") opts.json = true;
@@ -594,6 +648,10 @@ export function parseArgs(args, now = Date.now()) {
       const v = args[++i];
       if (v === undefined) throw new Error(`${a} needs a value`);
       if (a === "--state-dir") opts.stateDir = v;
+      else if (a === "--by") {
+        if (!["day", "week"].includes(v)) throw new Error("--by takes day or week");
+        opts.by = v;
+      }
       else if (a === "--compare") opts.compare = v;
       else {
         opts[a.slice(2)] = parseTime(v, now, a);
@@ -603,10 +661,11 @@ export function parseArgs(args, now = Date.now()) {
     else if (!opts.app) opts.app = a;
     else throw new Error(`unexpected argument: ${a}`);
   }
-  if (!opts.app) throw new Error("usage: blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--json] [--gh|--no-gh] [--state-dir <dir>]");
+  if (!opts.app) throw new Error("usage: blindforge stats <app> [--since <time>|<N>d] [--until <time>|<N>d] [--compare <time>|<commit>] [--slo [--check]] [--by day|week] [--json] [--gh|--no-gh] [--state-dir <dir>]");
   if (opts.until !== null && opts.until < opts.since) throw new Error("--until is before --since");
   if (opts.check && !opts.slo) throw new Error("--check works only with --slo");
   if (opts.slo && opts.compare !== null) throw new Error("--slo doesn't work with --compare");
+  if (opts.by && (opts.slo || opts.compare !== null)) throw new Error("--by doesn't work with --slo or --compare");
   opts.gh ??= opts.slo;
   return opts;
 }
@@ -762,6 +821,11 @@ export function statsMain(root, args, { loadApp, now = Date.now(), out = console
     return opts.check && sloResult.violated.length ? 1 : 0;
   }
   const base = { app: opts.app, since: opts.since, until: opts.until, now, issueInfo };
+  if (opts.by) {
+    const series = computeSeries(raw, { ...base, step: opts.by });
+    out(opts.json ? JSON.stringify(series, null, 2) : renderSeries(series));
+    return 0;
+  }
   if (opts.compare !== null) {
     const c = computeCompare(raw, compareSplit(opts.compare, { git }), base);
     out(opts.json ? JSON.stringify(c, null, 2) : renderCompare(c));
