@@ -29,9 +29,21 @@
 // - No deadlock: a process holds a heavy slot only while one phase runs, and that phase never waits for anything
 //   (no build slot, no merge lock, no second heavy slot), so every heavy slot comes back. A process waiting for a heavy
 //   slot may hold a build slot or the merge lock; nobody holding a heavy slot waits for those.
+//
+// First come, first served: a process that waits registers a ticket, and a freed slot goes to the oldest waiter, not to
+// whoever polls first (a queue that starts a new build the moment one ends would otherwise win every freed slot).
+//
+//   state/slots/waiting/<ms>-<pid>-<kind>.json   one per waiting process (kind: build | heavy): { pid, kind, since, ... }
+//
+// - acquireSlot / acquireSlotSync register the ticket before their first try and remove it once they hold the slot,
+//   on an error, and on exit (Ctrl+C / SIGTERM while waiting end the process through process.exit, so the exit hook
+//   runs). A ticket whose pid is gone (a process killed while it waited) is pruned under the lock, like a dead slot.
+// - A process may take a slot only while the live tickets of the same kind older than its own are fewer than the free
+//   slots (with one slot free: only when nobody older waits). A call without a ticket counts every ticket as older.
+// - The queue (bin/queue.mjs) subtracts the waiters from the free slots before it starts a build (machineFreeSlots).
 
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { spawnLimited } from "./stall.mjs";
 
 export const DEFAULT_MEMORY_PER_BUILD_GB = 4;
@@ -115,6 +127,64 @@ export function listSlots(dir, { prefix = BUILD_PREFIX } = {}) {
     .sort((a, b) => a.k - b.k);
 }
 
+// ---- Tickets: the line of waiting processes (see the top of this file) ----
+
+export const WAITING_DIR = "waiting";
+const kindOf = (prefix) => (prefix === HEAVY_PREFIX ? "heavy" : "build");
+const TICKET_RE = /^(\d+)-(\d+)-([a-z]+)\.json$/;
+
+// Join the line: a ticket file named so that names sort oldest first. Returns { file, pid, kind, since }
+export function registerTicket(dir, { prefix = BUILD_PREFIX, info = {}, pid = process.pid, now = Date.now } = {}) {
+  const wdir = join(dir, WAITING_DIR);
+  mkdirSync(wdir, { recursive: true });
+  const kind = kindOf(prefix);
+  const at = now();
+  const file = join(wdir, `${String(at).padStart(15, "0")}-${String(pid).padStart(10, "0")}-${kind}.json`);
+  const record = { ...info, pid, kind, since: new Date(at).toISOString() };
+  writeFileSync(file, JSON.stringify(record, null, 2));
+  return { file, pid, kind, since: record.since };
+}
+
+export function removeTicket(ticket) {
+  if (ticket?.file) rmSync(ticket.file, { force: true });
+}
+
+// The tickets of one kind, oldest first: [{ file, name, pid, kind, at, alive }]. Reads only the file names
+export function listTickets(dir, { prefix = BUILD_PREFIX, alive = pidAlive } = {}) {
+  let names = [];
+  try {
+    names = readdirSync(join(dir, WAITING_DIR));
+  } catch {
+    return [];
+  }
+  const kind = kindOf(prefix);
+  return names
+    .map((name) => { const m = name.match(TICKET_RE); return m && m[3] === kind ? { name, at: Number(m[1]), pid: Number(m[2]), kind } : null; })
+    .filter(Boolean)
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map((t) => ({ ...t, file: join(dir, WAITING_DIR, t.name), alive: alive(t.pid) }));
+}
+
+// Remove the tickets whose process is gone; returns the live ones, oldest first
+export function pruneTickets(dir, { prefix = BUILD_PREFIX, alive = pidAlive } = {}) {
+  const live = [];
+  for (const t of listTickets(dir, { prefix, alive })) {
+    if (t.alive) live.push(t);
+    else rmSync(t.file, { force: true });
+  }
+  return live;
+}
+
+// Where a ticket stands among the live tickets: { ahead, position (1-based), waiters }. Without a ticket, every
+// ticket is ahead
+export function ticketPosition(live, ticket) {
+  const mine = ticket?.file ? basename(ticket.file) : null;
+  const i = mine ? live.findIndex((t) => t.name === mine) : -1;
+  const ahead = i >= 0 ? i : mine ? live.filter((t) => t.name < mine).length : live.length;
+  const waiters = i >= 0 ? live.length : live.length + 1;
+  return { ahead, position: ahead + 1, waiters };
+}
+
 // "#12 resume, #34 build, main regress"
 export function describeHolders(holders) {
   return holders.map((h) => {
@@ -173,7 +243,10 @@ function reapLocked(dir, { alive, now, prefix }) {
 // Returns { slot: { k, file, n, info }, reaped } when it got one, or { slot: null, held: [holder], n, reaped } when all are taken
 // (or { slot: null, busy: true } when another process held the lock)
 // prefix: which semaphore (BUILD_PREFIX or HEAVY_PREFIX); they share the lock but count separately
-export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAlive, now = Date.now, prefix = BUILD_PREFIX } = {}) {
+// ticket: this process's place in line (registerTicket). It takes a slot only while fewer live tickets are older than
+// its own than there are free slots; without one, every ticket counts as older. A result without a slot carries
+// { position, waiters }: where it stands in line
+export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAlive, now = Date.now, prefix = BUILD_PREFIX, ticket = null } = {}) {
   if (!(Number.isInteger(n) && n >= 1)) throw new Error(`slot count must be a whole number of 1 or more (got ${n})`);
   mkdirSync(dir, { recursive: true });
   if (!lock(dir, { pid, alive, now })) return { slot: null, busy: true, held: listSlots(dir, { prefix }).map((s) => s.holder).filter(Boolean), n, reaped: [] };
@@ -183,7 +256,10 @@ export function tryAcquire(dir, { n, info = {}, pid = process.pid, alive = pidAl
     // The smallest N among this process and the current holders (apps may disagree)
     const limit = Math.min(n, ...held.map((s) => s.holder?.n).filter((x) => Number.isInteger(x) && x >= 1));
     const holders = held.map((s) => s.holder).filter(Boolean);
-    if (held.length >= limit) return { slot: null, held: holders, n: limit, reaped };
+    const line = ticketPosition(pruneTickets(dir, { prefix, alive: (p) => p === pid || alive(p) }), ticket);
+    const wait = { slot: null, held: holders, n: limit, reaped, position: line.position, waiters: line.waiters };
+    if (held.length >= limit) return wait;
+    if (line.ahead >= limit - held.length) return wait; // older waiters get the free slots first
     const taken = new Set(held.map((s) => s.k));
     for (let k = 0; ; k++) {
       if (taken.has(k)) continue;
@@ -225,7 +301,8 @@ function keep(slot, pid) {
 }
 
 // Wait until a slot is free and take it. Gives it back when the process exits.
-//   onWait({ held, n, waitedMs, first }): called on the first wait and then every remindMs
+//   onWait({ held, n, waitedMs, first, position, waiters }): called on the first wait and then every remindMs
+//     (position: this process's place among the waiters of the same kind, 1 = next)
 //   signals: while waiting, SIGINT / SIGTERM / SIGHUP end the process (exit 130 / 143 / 129), holding no slot.
 //            Once the slot is held nothing is installed: a handler would hold a signal back until a long synchronous
 //            step (spawnSync) returns. A process killed by a signal leaves its file, and the next process reaps it
@@ -237,9 +314,12 @@ export async function acquireSlot(dir, {
   let lastNote = null;
   const exitOn = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
   const handlers = {};
+  const ticket = registerTicket(dir, { prefix, info, pid, now });
+  const dropTicket = () => removeTicket(ticket);
+  process.on("exit", dropTicket);
   try {
     for (;;) {
-      const r = tryAcquire(dir, { n, info, pid, alive, now, prefix });
+      const r = tryAcquire(dir, { n, info, pid, alive, now, prefix, ticket });
       if (r.slot) return keep({ ...r.slot, waitedMs: now() - started }, pid);
       if (!r.busy && (lastNote === null || now() - lastNote >= remindMs)) {
         if (signals && lastNote === null) {
@@ -248,13 +328,15 @@ export async function acquireSlot(dir, {
             process.on(sig, handlers[sig]);
           }
         }
-        onWait({ held: r.held, n: r.n, waitedMs: now() - started, first: lastNote === null });
+        onWait({ held: r.held, n: r.n, waitedMs: now() - started, first: lastNote === null, position: r.position, waiters: r.waiters });
         lastNote = now();
       }
       await sleep(r.busy ? Math.min(pollMs, 50) : pollMs);
     }
   } finally {
     for (const [sig, h] of Object.entries(handlers)) process.removeListener(sig, h);
+    process.removeListener("exit", dropTicket);
+    dropTicket();
   }
 }
 
@@ -267,15 +349,36 @@ export function acquireSlotSync(dir, {
 } = {}) {
   const started = now();
   let lastNote = null;
-  for (;;) {
-    const r = tryAcquire(dir, { n, info, pid, alive, now, prefix });
-    if (r.slot) return keep({ ...r.slot, waitedMs: now() - started }, pid);
-    if (!r.busy && (lastNote === null || now() - lastNote >= remindMs)) {
-      onWait({ held: r.held, n: r.n, waitedMs: now() - started, first: lastNote === null });
-      lastNote = now();
+  const ticket = registerTicket(dir, { prefix, info, pid, now });
+  const dropTicket = () => removeTicket(ticket);
+  process.on("exit", dropTicket);
+  try {
+    for (;;) {
+      const r = tryAcquire(dir, { n, info, pid, alive, now, prefix, ticket });
+      if (r.slot) return keep({ ...r.slot, waitedMs: now() - started }, pid);
+      if (!r.busy && (lastNote === null || now() - lastNote >= remindMs)) {
+        onWait({ held: r.held, n: r.n, waitedMs: now() - started, first: lastNote === null, position: r.position, waiters: r.waiters });
+        lastNote = now();
+      }
+      sleepSync(r.busy ? Math.min(pollMs, 50) : pollMs);
     }
-    sleepSync(r.busy ? Math.min(pollMs, 50) : pollMs);
+  } finally {
+    process.removeListener("exit", dropTicket);
+    dropTicket();
   }
+}
+
+// ---- The queue's view (bin/queue.mjs) ----
+
+// How many builds may start now on the machine, as the queue sees it: the slot limit (the smallest N among this app and
+// the holders, as tryAcquire computes it) minus the held slots, the processes waiting in line (their tickets, the
+// queue's own children included) and the queue's children that have started but hold neither a slot nor a ticket yet.
+// holders: slot records ({ pid, n }); tickets: live build tickets ({ pid }); ownPids: the queue's running children
+export function machineFreeSlots({ n, holders = [], tickets = [], ownPids = [] }) {
+  const limit = Math.min(n, ...holders.map((h) => h?.n).filter((x) => Number.isInteger(x) && x >= 1));
+  const seen = new Set([...holders.map((h) => h?.pid), ...tickets.map((t) => t.pid)]);
+  const starting = ownPids.filter((p) => !seen.has(p)).length;
+  return Math.max(0, limit - holders.length - tickets.length - starting);
 }
 
 // ---- Heavy slots (see the top of this file) ----

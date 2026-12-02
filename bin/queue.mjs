@@ -6,7 +6,9 @@
 //   output in reports/<app>/queue-<runId>/<issue>.log). Merges still go one at a time through the per-app merge lock.
 // - N is capped by Docker's memory: floor(docker MemTotal GB / memoryPerBuildGB) (app config, default 4), and by
 //   maxParallelBuilds. The queue holds no build slot itself (bin/slots.mjs); each child build takes one, so builds
-//   started outside the queue count against the same limit.
+//   started outside the queue count against the same limit. Slots go first come, first served: before it starts a
+//   build, the queue subtracts the held slots and the processes already waiting in line (machineFreeSlots), so a
+//   build started by hand while the queue runs gets the next freed slot instead of losing it to the queue's next child.
 // - Dependencies come from the issue body (lines starting with "依存", "Depends on" or "Blocked by" — every #N on
 //   such a line) and from GitHub's "blocked by" relationships. An open dependency outside the queue is polled until
 //   it closes. A dependency inside the queue makes the issue wait for it.
@@ -24,8 +26,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  BUILD_PREFIX, DEFAULT_MEMORY_PER_BUILD_GB, describeHolders, dockerMemTotal, HEAVY_PREFIX, listSlots, memoryPerBuildGB, pidAlive,
-  SLOT_COMMANDS,
+  BUILD_PREFIX, DEFAULT_MEMORY_PER_BUILD_GB, describeHolders, dockerMemTotal, HEAVY_PREFIX, listSlots, listTickets, machineFreeSlots,
+  memoryPerBuildGB, pidAlive, SLOT_COMMANDS, slotCount, slotsDisabled,
 } from "./slots.mjs";
 import { fullRegressDue, regressMode, runFullRegressIfDue } from "./regress-scope.mjs";
 
@@ -106,8 +108,9 @@ export function findCycle(deps) {
 
 // Decide what to do now. items: the queue's items (in the order given). deps: issue -> [dep issue].
 // depStates: dep issue -> "open" | "closed" | "unknown" (from GitHub). slots: builds that may start now.
-// Returns { launch: [issue], waitingFor: {issue: "#N" | "memory" | null}, fail: [{issue, reason}] }
-export function plan(items, deps, depStates, slots, { cappedByMemory = false } = {}) {
+// slotsBusy: the machine's build slots (held or claimed by waiters in line) are what limits it, not --parallel.
+// Returns { launch: [issue], waitingFor: {issue: "#N" | "memory" | "slot" | null}, fail: [{issue, reason}] }
+export function plan(items, deps, depStates, slots, { cappedByMemory = false, slotsBusy = false } = {}) {
   const byIssue = Object.fromEntries(items.map((it) => [it.issue, it]));
   const launch = [];
   const waitingFor = {};
@@ -134,7 +137,7 @@ export function plan(items, deps, depStates, slots, { cappedByMemory = false } =
     if (broken) { fail.push({ issue: it.issue, reason: broken }); continue; }
     if (blocker) { waitingFor[it.issue] = blocker; continue; }
     if (free > 0) { launch.push(it.issue); free--; continue; }
-    waitingFor[it.issue] = cappedByMemory ? "memory" : null;
+    waitingFor[it.issue] = slotsBusy ? "slot" : cappedByMemory ? "memory" : null;
   }
   return { launch, waitingFor, fail };
 }
@@ -450,6 +453,19 @@ export async function queueMain(root, argv, { loadApp }) {
     log(`#${n}: build started (pid ${child.pid}, log ${logFile})`);
   };
 
+  // The machine's free build slots (bin/slots.mjs), minus the processes waiting in line for one
+  const slotsOn = !slotsDisabled(app);
+  const slotN = slotsOn ? slotCount(app, () => (Number.isFinite(cap.memGB) ? cap.memGB * 1024 ** 3 : dockerMemTotal())) : 0;
+  const machineSlots = () => {
+    const slotsDir = join(stateDir, "slots");
+    return machineFreeSlots({
+      n: slotN,
+      holders: listSlots(slotsDir, { prefix: BUILD_PREFIX }).map((x) => x.holder).filter((h) => h && pidAlive(h.pid)),
+      tickets: listTickets(slotsDir, { prefix: BUILD_PREFIX }).filter((t) => t.alive),
+      ownPids: [...children.values()].filter((ch) => ch.code === undefined).map((ch) => ch.pid),
+    });
+  };
+
   let lastDepPoll = 0;
   for (;;) {
     // Builds that ended
@@ -472,7 +488,10 @@ export async function queueMain(root, argv, { loadApp }) {
         refreshDeps();
         lastDepPoll = Date.now();
       }
-      const p = plan(q.items, deps, depStates, cap.effective - children.size, { cappedByMemory: cap.cappedByMemory });
+      // First come, first served: don't start a build that would take a freed slot ahead of a process already waiting
+      const byQueue = cap.effective - children.size;
+      const byMachine = slotsOn ? machineSlots() : Infinity;
+      const p = plan(q.items, deps, depStates, Math.min(byQueue, byMachine), { cappedByMemory: cap.cappedByMemory, slotsBusy: byMachine < byQueue });
       for (const f of p.fail) {
         Object.assign(item(f.issue), { status: "failed", result: "failed", waitingFor: null, finishedAt: new Date().toISOString() });
         log(`#${f.issue}: not built: ${f.reason}`);
