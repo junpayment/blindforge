@@ -534,13 +534,13 @@ function withHeavySlot(ctx, phase, fn) {
     n: heavyCount(ctx.app),
     prefix: HEAVY_PREFIX,
     info: { command: current?.command ?? phase, phase, app: ctx.app.name, target: current?.target ?? String(ctx.issue) },
-    onWait: ({ held, n, waitedMs, first }) => {
+    onWait: ({ held, n, waitedMs, first, position, waiters }) => {
       if (first) {
         waited = true;
-        log(`waiting for a heavy slot for ${phase} (${held.length} in use: ${holders(held)}; at most ${n} at once)`);
+        log(`waiting for a heavy slot for ${phase} (position ${position} of ${waiters}; ${held.length} in use: ${holders(held)}; at most ${n} at once)`);
         setStatus({ stage: "waiting-heavy" });
       } else {
-        log(`still waiting for a heavy slot for ${phase} (${inMin(waitedMs)}; in use: ${holders(held)})`);
+        log(`still waiting for a heavy slot for ${phase} (${inMin(waitedMs)}; position ${position} of ${waiters}; in use: ${holders(held)})`);
       }
     },
   });
@@ -2769,12 +2769,12 @@ async function takeBuildSlot(command, app, target) {
   const slot = await acquireSlot(join(STATE_DIR, "slots"), {
     n,
     info: { command, app: app.name, target: String(target) },
-    onWait: ({ held, n: limit, waitedMs, first }) => {
+    onWait: ({ held, n: limit, waitedMs, first, position, waiters }) => {
       if (first) {
-        log(`waiting for a free build slot (${held.length} in use: ${describeHolders(held)}; at most ${limit} at once)`);
+        log(`waiting for a free build slot (position ${position} of ${waiters}; ${held.length} in use: ${describeHolders(held)}; at most ${limit} at once)`);
         setStatus({ stage: "waiting-slot" });
       } else {
-        log(`still waiting for a build slot (${inMin(waitedMs)}; in use: ${describeHolders(held)})`);
+        log(`still waiting for a build slot (${inMin(waitedMs)}; position ${position} of ${waiters}; in use: ${describeHolders(held)})`);
       }
     },
   });

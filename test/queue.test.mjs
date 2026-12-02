@@ -51,6 +51,8 @@ test("plan: in order, up to the free slots", () => {
   assert.deepEqual(p.launch, ["1", "2"]);
   assert.deepEqual(p.waitingFor, { 3: null });
   assert.deepEqual(plan(items(["1"], ["2"]), {}, {}, 1, { cappedByMemory: true }).waitingFor, { 2: "memory" });
+  // The machine's slots are what limits it (held, or claimed by builds already waiting in line)
+  assert.deepEqual(plan(items(["1"], ["2"]), {}, {}, 0, { cappedByMemory: true, slotsBusy: true }).waitingFor, { 1: "slot", 2: "slot" });
 });
 
 test("plan: a dependency inside the queue goes first, even if listed later", () => {

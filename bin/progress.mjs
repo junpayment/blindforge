@@ -430,7 +430,7 @@ export function renderQueue(q, { c, now = Date.now(), alive = true } = {}) {
     if (x.status === "running") {
       lines.push(`    ${c.cyan}▶${c.reset} #${x.issue} running${x.startedAt ? ` ${fmt(now - at(x.startedAt), { seconds: true })}` : ""}`);
     } else {
-      const why = x.waitingFor === "memory" ? "free memory" : x.waitingFor ? x.waitingFor : "a free slot";
+      const why = x.waitingFor === "memory" ? "free memory" : x.waitingFor === "slot" ? "a free build slot (others are in line)" : x.waitingFor ? x.waitingFor : "a free slot";
       lines.push(`    ${c.dim}… #${x.issue} waiting for ${why}${c.reset}`);
     }
   }
