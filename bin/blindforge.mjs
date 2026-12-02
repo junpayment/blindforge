@@ -65,6 +65,7 @@ import { skipUnmerged, splitUnmerged, unimplementedSpecs, unmergedIds, unmergedN
 import { failFastSettings, joinArgs, maxFailuresArg, ratioEnv, regressOutcome, stopLine, stopNote } from "./regress-stop.mjs";
 import { summarize as summarizeProgress } from "./holdout-progress.mjs";
 import { exclusionLine, runExclusion } from "./run-exclusion.mjs";
+import { BASE_RUNS, baseOutcomes, decideUnsure, failureMessage } from "./unsure-base.mjs";
 import {
   changedTestIds, excludedByOwners, knownRegressions, ownedBy, parseUpdatedTests, protectedNote, pruneOwners, readOwners, recordOwners,
   recordRegressionOwners, restoreTests, skipLines,
@@ -1982,7 +1983,8 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
     return {};
   }
   const pick = (v) => (verdict.ids ?? []).filter((x) => x.verdict === v && ids.includes(x.id));
-  const tests = pick("test"), impls = pick("implementation"), specs = pick("spec"), unsure = pick("unsure");
+  const tests = pick("test"), impls = pick("implementation"), specs = pick("spec");
+  let unsure = pick("unsure");
   const names = (xs) => xs.map((x) => x.id).join(", ") || "-";
   log(`judge: test ${names(tests)} / implementation ${names(impls)} / spec ${names(specs)} / unsure ${names(unsure)}`);
   // An escalated ID judged implementation again: say why the test's procedure is right (or that it didn't say)
@@ -1997,6 +1999,12 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
   if (specs.length > 0) {
     if (tests.length > 0) fixTestsFromJudge(ctx, tests, dir, n, { causes: testCauses(tests) });
     return { stop: true, code: proposeSpecChange(ctx, specs, dir) };
+  }
+  // Before stopping for a human: an unsure test that passes on the base branch was broken by this change
+  if (unsure.length > 0 && ctx.app.unsureBaseCheck !== false) {
+    const checked = checkUnsureOnBase(ctx, unsure, { reportDir, n });
+    unsure = checked.unsure;
+    impls.push(...checked.implementation);
   }
   if (unsure.length > 0) {
     const url = openPr(ctx, {
@@ -2027,6 +2035,47 @@ function adjudicate(ctx, ids, history, { reportDir = ctx.reportDir, gatesLog, wh
     }
   }
   return { rescore, implementation: impls.map((x) => x.id), tests: rescore ? [...new Set([...tests.map((x) => x.id), ...fix.swept])] : [] };
+}
+
+// The judge's unsure IDs, run against the base branch (this branch's merge base: the app without this change),
+// BASE_RUNS times without retries, as the holdout writer's check runs against the unimplemented app
+// (bin/unsure-base.mjs). Returns { implementation: [items], unsure: [items still unsure] }; IDs that are
+// intermittent on base go to the flaky ledger and are dropped from both. Any error keeps them all unsure
+function checkUnsureOnBase(ctx, unsure, { reportDir, n }) {
+  const ids = unsure.map((x) => x.id);
+  const names = judgeCallNames(ctx.issue, n);
+  const baseDir = join(ROOT, "work", ctx.app.name, `issue-${ctx.issue}-base`);
+  const bctx = { ...ctx, reportDir: join(ctx.reportRoot, `${names.dir}-base`) };
+  try {
+    const sha = sh("git", ["-C", ctx.workspace, "merge-base", "HEAD", `origin/${ctx.app.baseBranch}`]);
+    rmSync(baseDir, { recursive: true, force: true });
+    sh("git", ["clone", "-q", ctx.workspace, baseDir]);
+    // The app container clones the checked-out branch, so put a branch on the base commit
+    sh("git", ["-C", baseDir, "checkout", "-q", "-B", "blindforge-base", sha]);
+    rmSync(bctx.reportDir, { recursive: true, force: true });
+    mkdirSync(bctx.reportDir, { recursive: true });
+    log(`judge: running the unsure ${ids.join(", ")} against the base branch (${sha.slice(0, 7)}), ${BASE_RUNS} times`);
+    runHoldout({ ...bctx, workspace: baseDir, notFlaky: new Set(ids) }, {
+      grep: idGrep(ids), args: `--retries=0 --repeat-each=${BASE_RUNS}`, label: `the judge's unsure tests against the base branch`,
+    });
+  } catch (e) {
+    log(`judge: could not run the unsure tests against the base branch (${e.message.split("\n")[0]}). Keeping them unsure`);
+    return { implementation: [], unsure };
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+  const baseTests = reportTests(join(bctx.reportDir, "report.json"));
+  let branchReport = null;
+  try { branchReport = JSON.parse(readFileSync(join(reportDir, "report.json"), "utf8")); } catch { /* no failure lines then */ }
+  const failures = Object.fromEntries(ids.map((id) => [id, failureMessage(branchReport, id)]));
+  const decision = decideUnsure(unsure, baseOutcomes(baseTests, ids), { specFile: ctx.target?.file, failures });
+  for (const line of decision.lines) log(line);
+  if (decision.flaky.length) {
+    const flaky = new Set(decision.flaky);
+    const items = [...new Map(baseTests.filter((t) => flaky.has(t.id)).map((t) => [t.id, t])).values()];
+    noteFlaky(ctx, items, `the judge was unsure; passed once and failed once on the base branch (${BASE_RUNS} runs, no retries)`);
+  }
+  return { implementation: decision.implementation, unsure: decision.unsure };
 }
 
 // Test findings go to the test writer, who still can't see the implementation. It fixes the tests against the spec
