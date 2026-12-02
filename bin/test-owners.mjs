@@ -234,20 +234,30 @@ export function helperCallerIds(changes, files) {
 
 const ownersFile = (appName, stateDir) => join(stateDir, `${appName}.test-owners.json`);
 
-// { "<ID>": { issue, at } }; {} when there is none or it can't be read
+// { "<ID>": { issue, at, others? } }; {} when there is none or it can't be read. issue: the latest issue that changed the
+// test; others: earlier issues that changed it too (kept while they're open, see recordOwners)
 export function readOwners(appName, { stateDir = DEFAULT_STATE_DIR } = {}) {
   try {
     const data = JSON.parse(readFileSync(ownersFile(appName, stateDir), "utf8"));
     const out = {};
     for (const [id, v] of Object.entries(data ?? {})) {
       const issue = Number(v?.issue);
-      if (/^[A-Z]+\d+$/.test(id) && Number.isInteger(issue) && issue > 0) out[id] = { issue, at: v.at ?? null };
+      if (!/^[A-Z]+\d+$/.test(id) || !Number.isInteger(issue) || issue <= 0) continue;
+      out[id] = { issue, at: v.at ?? null };
+      const others = otherOwners(v?.others, issue);
+      if (others.length) out[id].others = others;
     }
     return out;
   } catch {
     return {};
   }
 }
+
+const otherOwners = (list, issue) => [...new Set((Array.isArray(list) ? list : []).map(Number))]
+  .filter((n) => Number.isInteger(n) && n > 0 && n !== Number(issue)).sort((a, b) => a - b);
+
+// Every issue an entry names: the latest one first, then the earlier ones
+const ownersOf = (v) => [Number(v?.issue), ...otherOwners(v?.others, v?.issue)].filter((n) => Number.isInteger(n) && n > 0);
 
 function writeOwners(appName, owners, stateDir) {
   mkdirSync(stateDir, { recursive: true });
@@ -263,7 +273,14 @@ export function recordOwners(appName, issue, ids, { stateDir = DEFAULT_STATE_DIR
   const list = [...new Set(ids)].filter((id) => /^[A-Z]+\d+$/.test(id));
   if (!Number.isInteger(n) || n <= 0 || list.length === 0) return [];
   const owners = readOwners(appName, { stateDir });
-  for (const id of list) owners[id] = { issue: n, at };
+  // Two open issues can change the same test (or a helper it calls): the test then has to wait for both, so the earlier
+  // owner is kept in others instead of being overwritten. Otherwise a build scored a test already rewritten to another
+  // open issue's behaviour, which its branch can't have (pruneOwners drops the closed ones)
+  for (const id of list) {
+    const before = owners[id] ? ownersOf(owners[id]) : [];
+    const others = otherOwners(before, n);
+    owners[id] = { issue: n, at, ...(others.length ? { others } : {}) };
+  }
   writeOwners(appName, owners, stateDir);
   return list.sort(byId);
 }
@@ -273,9 +290,19 @@ export function recordOwners(appName, issue, ids, { stateDir = DEFAULT_STATE_DIR
 export function pruneOwners(appName, openIssues, { stateDir = DEFAULT_STATE_DIR } = {}) {
   const open = new Set([...openIssues].map(Number));
   const owners = readOwners(appName, { stateDir });
-  const kept = Object.fromEntries(Object.entries(owners).filter(([, v]) => open.has(v.issue)));
+  const kept = {};
+  let changed = false;
+  for (const [id, v] of Object.entries(owners)) {
+    const still = ownersOf(v).filter((n) => open.has(n));
+    if (!still.length) { changed = true; continue; }
+    // The latest open owner stays the owner; a closed latest owner hands the entry to the next open one
+    const issue = open.has(v.issue) ? v.issue : still[0];
+    const others = otherOwners(still, issue);
+    kept[id] = { issue, at: v.at, ...(others.length ? { others } : {}) };
+    if (issue !== v.issue || others.length !== otherOwners(v.others, v.issue).length) changed = true;
+  }
   const dropped = Object.keys(owners).length - Object.keys(kept).length;
-  if (dropped > 0) writeOwners(appName, kept, stateDir);
+  if (changed) writeOwners(appName, kept, stateDir);
   return dropped;
 }
 
@@ -287,11 +314,11 @@ export function excludedByOwners(owners, { self = null, openIssues = [], merged 
   const open = new Set([...openIssues].map(Number));
   if (merged !== null && merged !== undefined) open.delete(Number(merged));
   const out = new Map();
+  const me = self !== null && self !== undefined ? Number(self) : null;
   for (const id of Object.keys(owners ?? {}).sort(byId)) {
-    const issue = Number(owners[id]?.issue);
-    if (!Number.isInteger(issue) || !open.has(issue)) continue;
-    if (self !== null && self !== undefined && issue === Number(self)) continue;
-    out.set(id, issue);
+    // Left out when any other open issue changed it, even if this issue changed it last
+    const other = ownersOf(owners[id]).find((n) => open.has(n) && n !== me);
+    if (other !== undefined) out.set(id, other);
   }
   return out;
 }
@@ -353,7 +380,7 @@ export function parseUpdatedTests(text, { ownIds = [], knownIds = null } = {}) {
 export function ownedBy(owners, issue) {
   const n = Number(issue);
   if (!Number.isInteger(n)) return [];
-  return Object.keys(owners ?? {}).filter((id) => Number(owners[id]?.issue) === n).sort(byId);
+  return Object.keys(owners ?? {}).filter((id) => ownersOf(owners[id]).includes(n)).sort(byId);
 }
 
 // ---- Known regressions ----
