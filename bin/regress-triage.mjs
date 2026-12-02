@@ -14,7 +14,8 @@
 //                   an open regression issue already has that cause (or the judge names it in "existingIssue"), its
 //                   IDs are added to it in a comment instead. Not built automatically
 //   spec            a spec PR with the judge's corrected spec, left for a human to merge
-//   unsure          stays in the regress issue with the judge's question
+//   unsure          runs once more; passing, it is resolved (the failure didn't repeat), else it stays in the regress
+//                   issue with the judge's question
 //
 // Specs merged but not implemented yet (issue open) are not in effect: the judge is told so, and a test or implementation
 // verdict that still rests on one becomes unsure (guardUnimplemented).
@@ -517,7 +518,11 @@ export function triageRows({ sorted, specOf, testResults = new Map(), issues = n
     const url = specPrs.get(x.id);
     rows.push({ id: x.id, spec: spec(x.id), verdict: "spec", outcome: `${String(x.specProblem ?? "").trim() || "spec problem"}${url ? ` Spec PR: ${url}` : " (no spec PR: fix the spec by hand)"}` });
   }
-  for (const x of sorted.unsure) rows.push({ id: x.id, spec: spec(x.id), verdict: "unsure", outcome: `needs a human: ${x.question ?? "(no question)"}` });
+  for (const x of sorted.unsure) {
+    rows.push({ id: x.id, spec: spec(x.id), verdict: "unsure", outcome: testResults.get(x.id) === "passes"
+      ? "passed on a re-run: the failure didn't repeat (an overloaded machine or a flaky test)"
+      : `needs a human: ${x.question ?? "(no question)"}` });
+  }
   for (const id of sorted.missing) rows.push({ id, spec: spec(id), verdict: "none", outcome: "the judge said nothing about it (needs a human)" });
   // Tests the writer swept for the same causes that didn't fail in this run (or didn't run)
   for (const id of swept) {
@@ -603,15 +608,27 @@ export function runTriage({ ids, failing = ids, specOf, judge, fixTests, rerun, 
   const otherVerdict = new Set([...sorted.implementation, ...sorted.spec, ...sorted.unsure].map((x) => x.id));
   const { ids: rerunIds, extra } = withSwept(fixed, swept);
   const counted = rerunIds.filter((id) => !otherVerdict.has(id) || fixed.includes(id));
-  if (rerunIds.length) {
+  // The judge's unsure tests run once more too, in the same run: a failure that doesn't repeat (timeouts while the
+  // machine was overloaded, a flaky test) is what a person would rule out first, before asking anyone about it
+  // (Not the ones made unsure because their verdict rested on an unimplemented spec: those fail until it is built)
+  const unsureIds = sorted.unsure.filter((x) => !x.ignored).map((x) => x.id).filter((id) => !rerunIds.includes(id));
+  if (rerunIds.length || unsureIds.length) {
     let summary = [];
-    try { summary = rerun(rerunIds) ?? []; } catch (e) { log(`regress triage: could not re-run the fixed tests: ${String(e?.message ?? e).split("\n")[0]}`); }
-    for (const id of counted) {
+    try { summary = rerun([...rerunIds, ...unsureIds]) ?? []; } catch (e) { log(`regress triage: could not re-run the fixed tests: ${String(e?.message ?? e).split("\n")[0]}`); }
+    const outcome = (id) => {
       const results = summary.filter((x) => x.id === id);
-      testResults.set(id, results.length && results.every((x) => x.status === "passed") ? "passes" : "fails");
+      return results.length && results.every((x) => x.status === "passed") ? "passes" : "fails";
+    };
+    for (const id of counted) testResults.set(id, outcome(id));
+    if (counted.length) {
+      const passing = counted.filter((id) => testResults.get(id) === "passes");
+      log(`regress triage: after the test fix, ${passing.length} of ${counted.length} pass${extra.length ? ` (${extra.length} swept)` : ""}${passing.length < counted.length ? `; still failing: ${counted.filter((id) => !passing.includes(id)).join(", ")}` : ""}`);
     }
-    const passing = counted.filter((id) => testResults.get(id) === "passes");
-    log(`regress triage: after the test fix, ${passing.length} of ${counted.length} pass${extra.length ? ` (${extra.length} swept)` : ""}${passing.length < counted.length ? `; still failing: ${counted.filter((id) => !passing.includes(id)).join(", ")}` : ""}`);
+    if (unsureIds.length) {
+      for (const id of unsureIds) testResults.set(id, outcome(id) === "passes" ? "passes" : "unsure");
+      const gone = unsureIds.filter((id) => testResults.get(id) === "passes");
+      log(`regress triage: the unsure tests on a re-run: ${gone.length} of ${unsureIds.length} pass${gone.length ? ` (the failure didn't repeat: ${gone.join(", ")})` : ""}`);
+    }
   }
 
   // One issue per cause for the regressions, or a comment on the open one that already has it
