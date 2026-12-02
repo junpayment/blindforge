@@ -460,3 +460,26 @@ test("machineFreeSlots: the queue's free slots minus the holders, the waiters in
   // A holder from an app with a smaller limit lowers it, as in tryAcquire
   assert.equal(machineFreeSlots({ n: 3, holders: [{ pid: 1, n: 2 }] }), 1);
 });
+
+test("records carry pidStartedAt; a slot or ticket whose pid was reused by another process is reaped", (t) => {
+  const dir = tmp(t);
+  const T = Date.parse("2026-03-01T10:00:00Z");
+  // This process: its slot and ticket record its start time
+  const own = tryAcquire(dir, { n: 3, info: { command: "build", target: "1" } });
+  assert.ok(Number.isFinite(own.slot.info.pidStartedAt));
+  const ownTicket = registerTicket(dir, { info: { command: "build" } });
+  assert.ok(Number.isFinite(JSON.parse(readFileSync(ownTicket.file, "utf8")).pidStartedAt));
+  removeTicket(ownTicket);
+  // A hard-killed build's slot and ticket (another pid, start time T); its pid now belongs to an unrelated process
+  writeFileSync(join(dir, "slot-1"), JSON.stringify({ pid: 777, pidStartedAt: T, command: "build", target: "9", n: 3 }));
+  registerTicket(dir, { pid: 778, pidStartedAt: T, now: () => 1 });
+  const started = new Map([[process.pid, null], [777, T + 86_400_000], [778, T]]);
+  // alive(pid, record): the record's start must match the pid's actual start (a mock of ps)
+  const alive = (pid, rec) => pid === process.pid || (started.has(pid) && started.get(pid) === rec?.pidStartedAt);
+  assert.deepEqual(listTickets(dir, { alive }).map((x) => [x.pid, x.alive]), [[778, true]]);
+  const r = tryAcquire(dir, { n: 3, pid: 900, alive });
+  assert.deepEqual(r.reaped.map((s) => s.holder.pid), [777]);
+  started.set(778, T + 60_000); // the waiter was killed too and its pid reused
+  assert.deepEqual(pruneTickets(dir, { alive }).map((x) => x.pid), []);
+  own.slot && releaseSlot(own.slot);
+});

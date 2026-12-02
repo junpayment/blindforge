@@ -147,3 +147,18 @@ test("othersAtWork: queues draining together leave the regression to the lowest 
   assert.deepEqual(othersAtWork({ app: "app", selfPid: 20, states: [q(10, "skipped")], alive }), []);
   assert.deepEqual(othersAtWork({ app: "app", selfPid: 10, states: [q(20, "running")], alive }).map((o) => o.pid), [20]);
 });
+
+test("othersAtWork: a build killed hard whose pid now belongs to another process is not at work", () => {
+  const T = Date.parse("2026-03-01T10:00:00Z");
+  // What ps would say: pid 200 is a build still running; 300 and 301 were reused by system daemons a day later
+  const actual = new Map([[200, T], [300, T + 86_400_000], [301, T + 86_400_000]]);
+  const alive = (pid, rec) => actual.has(pid) && (rec?.pidStartedAt === undefined || actual.get(pid) === rec.pidStartedAt);
+  const states = [
+    { command: "build", app: "app", target: "7", pid: 200, pidStartedAt: T },
+    { command: "build", app: "app", target: "8", pid: 300, pidStartedAt: T }, // dead a day, no result: abandoned
+    { command: "resume", app: "app", target: "9", pid: 301, pidStartedAt: T },
+  ];
+  const slotHolders = [{ app: "app", command: "build", target: "8", pid: 300, pidStartedAt: T }];
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 100, states, slotHolders, alive }).map((o) => o.pid), [200]);
+  assert.deepEqual(othersAtWork({ app: "app", selfPid: 100, states: states.slice(1), slotHolders, alive }), []);
+});

@@ -27,8 +27,9 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { join } from "node:path";
 import {
   BUILD_PREFIX, DEFAULT_MEMORY_PER_BUILD_GB, describeHolders, dockerMemTotal, HEAVY_PREFIX, listSlots, listTickets, machineFreeSlots,
-  memoryPerBuildGB, pidAlive, SLOT_COMMANDS, slotCount, slotsDisabled,
+  memoryPerBuildGB, recordAlive, SLOT_COMMANDS, slotCount, slotsDisabled,
 } from "./slots.mjs";
+import { ownStartedAt } from "./liveness.mjs";
 import { fullRegressDue, regressMode, runFullRegressIfDue } from "./regress-scope.mjs";
 
 const GH_TIMEOUT_MS = 60_000;
@@ -144,30 +145,33 @@ export function plan(items, deps, depStates, slots, { cappedByMemory = false, sl
 
 // Other blindforge processes of this app that are still at work, so the full regression at the end of a queue
 // should not start now. From the run and queue files in state/ and the slot files in state/slots/:
-//   - a run (build, run, resume, holdout, regress) of the app whose file has no result and whose pid is alive
+// "Alive" is alive(pid, record): the pid exists and is still the process that wrote the record (its pidStartedAt, see
+// bin/liveness.mjs). A run killed hard keeps no result; once its pid is reused by another process it counts as
+// abandoned, not at work.
+//   - a run (build, run, resume, holdout, regress) of the app whose file has no result and whose process is alive
 //     (this also covers a build still waiting for a build slot)
 //   - a queue of the app that has not finished and whose pid is alive. Queues that drain together decide by pid:
 //     another queue at its end (endRegress "checking" or "waiting") counts only when its pid is lower than ours, so
 //     exactly one of them runs the regression; one that skipped it ("skipped") no longer counts
 //   - a held build or heavy slot of the app
 // states: parsed state/*.json files. slotHolders: the records of state/slots/*. Returns [{ pid, command, target }]
-export function othersAtWork({ app, selfPid, states = [], slotHolders = [], alive = pidAlive }) {
+export function othersAtWork({ app, selfPid, states = [], slotHolders = [], alive = recordAlive }) {
   const out = new Map();
   const add = (pid, command, target) => { if (!out.has(pid)) out.set(pid, { pid, command, target: target ?? "?" }); };
   for (const s of states) {
     if (!s || s.app !== app || s.pid === selfPid || !Number.isInteger(s.pid)) continue;
     if (s.command === "queue") {
-      if (s.finishedAt || !alive(s.pid)) continue;
+      if (s.finishedAt || !alive(s.pid, s)) continue;
       if (s.endRegress === "skipped") continue;
       if ((s.endRegress === "checking" || s.endRegress === "waiting") && s.pid > selfPid) continue;
       add(s.pid, "queue", `pid ${s.pid}`);
     } else if (SLOT_COMMANDS.has(s.command)) {
-      if (s.result || !alive(s.pid)) continue;
+      if (s.result || !alive(s.pid, s)) continue;
       add(s.pid, s.command, s.target);
     }
   }
   for (const h of slotHolders) {
-    if (!h || h.app !== app || h.pid === selfPid || !alive(h.pid)) continue;
+    if (!h || h.app !== app || h.pid === selfPid || !alive(h.pid, h)) continue;
     add(h.pid, h.command, h.target);
   }
   return [...out.values()];
@@ -364,7 +368,7 @@ export async function queueMain(root, argv, { loadApp }) {
 
   const q = {
     file: join(stateDir, `${app.name}-queue-${runId}.json`),
-    command: "queue", app: app.name, pid: process.pid, startedAt, parallel: cap.effective,
+    command: "queue", app: app.name, pid: process.pid, pidStartedAt: ownStartedAt(), startedAt, parallel: cap.effective,
     items: opts.issues.map((issue) => ({
       issue, status: "waiting", waitingFor: null, startedAt: null, finishedAt: null, result: null, stateFile: null,
     })),
@@ -460,7 +464,7 @@ export async function queueMain(root, argv, { loadApp }) {
     const slotsDir = join(stateDir, "slots");
     return machineFreeSlots({
       n: slotN,
-      holders: listSlots(slotsDir, { prefix: BUILD_PREFIX }).map((x) => x.holder).filter((h) => h && pidAlive(h.pid)),
+      holders: listSlots(slotsDir, { prefix: BUILD_PREFIX }).map((x) => x.holder).filter((h) => h && recordAlive(h.pid, h)),
       tickets: listTickets(slotsDir, { prefix: BUILD_PREFIX }).filter((t) => t.alive),
       ownPids: [...children.values()].filter((ch) => ch.code === undefined).map((ch) => ch.pid),
     });
