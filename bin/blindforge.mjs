@@ -2794,8 +2794,11 @@ function checkSpecDraft(ctx, issue, title, added) {
   }
   // Only the draft may change; anything else the checker touched is put back
   const git = (...a) => sh("git", ["-C", ctx.workspace, ...a]);
+  // sh() trims its output, so the first line may have lost the leading space of its status (" M x" → "M x"):
+  // read the status and the path with a pattern instead of fixed columns
   const status = git("status", "--porcelain", "--untracked-files=all").split("\n").filter(Boolean)
-    .map((l) => ({ untracked: l.startsWith("??"), file: l.slice(3) }))
+    .map((l) => l.match(/^\s*(\?\?|[MADRCU!]{1,2})\s+(.+)$/)).filter(Boolean)
+    .map((m) => ({ untracked: m[1] === "??", file: m[2] }))
     .filter((x) => !added.includes(x.file) && x.file !== ".blindforge-spec-check.md");
   const tracked = status.filter((x) => !x.untracked).map((x) => x.file);
   const untracked = status.filter((x) => x.untracked).map((x) => x.file);
