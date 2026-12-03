@@ -609,8 +609,19 @@ export function renderSlo(r, { title = "SLO" } = {}) {
 }
 
 // gh: when each issue was closed (null while open). Missing gh or a failed lookup leaves the issue out
-export function ghIssueInfo(repo, issues, { exec = execFileSync } = {}) {
+export function ghIssueInfo(repo, issues, { exec = execFileSync, limit = 1000 } = {}) {
   const info = new Map();
+  const opts = { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] };
+  // One call for every closed issue (one call per issue took minutes once an app had a few hundred). If it fails, the
+  // issues are looked up one by one as before
+  try {
+    const closed = JSON.parse(exec("gh", ["issue", "list", "-R", repo, "--state", "closed", "--limit", String(limit), "--json", "number,closedAt"], opts));
+    const want = new Set([...issues].map(String));
+    for (const j of closed) if (want.has(String(j.number)) && j.closedAt) info.set(String(j.number), { closedAt: j.closedAt });
+    return info;
+  } catch {
+    // fall through
+  }
   for (const n of issues) {
     try {
       const j = JSON.parse(exec("gh", ["issue", "view", String(n), "-R", repo, "--json", "state,closedAt"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
