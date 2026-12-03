@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { acceptanceIds, guessSpec, issueFromCommit, titleIds, withSpecLine } from "../bin/flaky-spec.mjs";
+import { acceptanceIds, failureExcerpt, guessSpec, issueFromCommit, titleIds, withSpecLine } from "../bin/flaky-spec.mjs";
 
 const spec = (rows, gates = []) => [
   "# Spec", "", "## Acceptance criteria", "", "| ID | Criterion |", "| --- | --- |",
@@ -75,4 +75,16 @@ test("guessSpec: without IDs or a matching name, the spec of the issue whose bui
   assert.deepEqual(guessSpec({ ...t, addedBy: 42 }, specs3), { file: "specs/012-notes-and-tags.md", why: "the spec of #42, whose build added e2e/tag-note.spec.ts" });
   assert.equal(guessSpec(t, specs3).file, null);
   assert.equal(guessSpec({ ...t, addedBy: 99 }, specs3).file, null);
+});
+
+test("failureExcerpt: the first failed result's error, first lines without colour codes", () => {
+  const results = [
+    { status: "failed", error: { message: "\x1b[31mError: expect(locator).toBeVisible() failed\x1b[39m\nLocator: x\nline3\nline4" } },
+    { status: "passed" },
+  ];
+  assert.equal(failureExcerpt(results, { maxLines: 2 }), "Error: expect(locator).toBeVisible() failed\nLocator: x");
+  assert.equal(failureExcerpt([{ status: "timedOut", errors: [{ message: "Test timeout of 30000ms exceeded." }] }]), "Test timeout of 30000ms exceeded.");
+  assert.equal(failureExcerpt([{ status: "passed" }]), "");
+  assert.equal(failureExcerpt(undefined), "");
+  assert.equal(failureExcerpt([{ status: "failed", error: { message: "x".repeat(50) } }], { maxChars: 10 }), `${"x".repeat(10)}…`);
 });

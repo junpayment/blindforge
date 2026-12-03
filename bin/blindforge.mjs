@@ -50,7 +50,7 @@ import { decideReuse, describeResult, gitTree, hashText, makeRecord, parseRecord
 import { baseMovedLine, decideBaseMerge, mergeBase, mergeMovingBase } from "./conflicts.mjs";
 import { mergeHoldoutPr, syncHoldoutBranch } from "./holdout-merge.mjs";
 import { checkScript, ensureHoldoutChecks, holdoutCheckCommands, staticChecksFindings, unionImports } from "./holdout-checks.mjs";
-import { acceptanceIds, guessSpec, issueFromCommit, withSpecLine } from "./flaky-spec.mjs";
+import { acceptanceIds, failureExcerpt, guessSpec, issueFromCommit, withSpecLine } from "./flaky-spec.mjs";
 import {
   describeFailure, failedTwice, flakyItem, rerunCommand, gatesFeedbackFromLog, parseConfirmedReal, parseGatesFailures, retryDecision, serializeConfirmedReal,
 } from "./gates-flaky.mjs";
@@ -910,7 +910,7 @@ function reportTests(reportFile) {
   const out = [];
   const walk = (suite) => {
     for (const spec of suite.specs ?? []) {
-      for (const t of spec.tests) out.push({ id: spec.title.split(/\s+/)[0], title: spec.title, file: spec.file, status: t.status, ok: spec.ok });
+      for (const t of spec.tests) out.push({ id: spec.title.split(/\s+/)[0], title: spec.title, file: spec.file, status: t.status, ok: spec.ok, error: failureExcerpt(t.results) });
     }
     for (const child of suite.suites ?? []) walk(child);
   };
@@ -949,6 +949,9 @@ function noteFlaky(ctx, items, how, { repo = ctx.app.holdoutRepo } = {}) {
         `- Latest: ${how}, during \`${source}\``,
         "",
         "Fix the test so it waits for the state it checks: no fixed sleeps, no reads that don't wait, nothing measured mid-animation. If the app itself is racy, say so here, so it can be fixed in the app.",
+        // What failed, so whoever fixes it starts from the evidence instead of digging through the reports
+        ...(x.error ? ["", "Latest failure:", "", "```text", x.error.replace(/```/g, "ʼʼʼ"), "```"] : []),
+        ...(ctx.reportDir ? ["", `Report: \`${ctx.reportDir}\` (report.json, test-results/ with error-context.md) on the machine that ran it`] : []),
       ].join("\n");
       // In the app repo the issue is something to build: name the spec, so `blindforge build` takes it as it is
       if (repo === ctx.app.repo) body = withSpecLine(body, guessSpec({ ...x, addedBy: addedByIssue(ctx.workspace, x.file) }, appSpecs(ctx.workspace)));

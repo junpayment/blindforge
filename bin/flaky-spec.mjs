@@ -66,3 +66,15 @@ export function withSpecLine(body, guess) {
   if (guess.file) return `spec: ${guess.file}\n\n${body}`;
   return `${body}\n\nblindforge could not tell which spec this test belongs to (${guess.why}). Add a \`spec: specs/<file>.md\` line at the top so \`blindforge build\` can take this issue.`;
 }
+
+// The first failure of a test in a Playwright JSON report entry (its results), for the flaky issue: the error message's
+// first lines, without colour codes, at most maxLines lines and maxChars characters. "" when no result failed
+export function failureExcerpt(results, { maxLines = 12, maxChars = 1500 } = {}) {
+  const failed = (results ?? []).find((r) => r && r.status !== "passed" && r.status !== "skipped" && (r.error || r.errors?.length));
+  if (!failed) return "";
+  const err = failed.error ?? failed.errors[0];
+  const text = String(err?.message ?? err?.value ?? "").replace(/\x1b\[[0-9;]*m/g, "").trim();
+  if (!text) return "";
+  const lines = text.split("\n").slice(0, maxLines).join("\n");
+  return lines.length > maxChars ? `${lines.slice(0, maxChars)}…` : lines;
+}
