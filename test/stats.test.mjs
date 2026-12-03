@@ -303,7 +303,18 @@ test("renderStats prints every KPI; parseArgs; statsMain reads a state dir and p
   }
 });
 
-test("ghIssueInfo: closed issues only; a failed lookup is skipped", () => {
+test("ghIssueInfo: one list call for the closed issues, only the ones asked for", () => {
+  const calls = [];
+  const exec = (_cmd, args) => {
+    calls.push(args[1]);
+    return JSON.stringify([{ number: 1, closedAt: iso(5) }, { number: 9, closedAt: iso(6) }]);
+  };
+  const info = ghIssueInfo("example/app", ["1", "2"], { exec });
+  assert.deepEqual([...info], [["1", { closedAt: iso(5) }]]);
+  assert.deepEqual(calls, ["list"]);
+});
+
+test("ghIssueInfo: when the list fails, one lookup per issue; closed issues only; a failed lookup is skipped", () => {
   const exec = (_cmd, args) => {
     const n = args[2];
     if (n === "1") return JSON.stringify({ state: "CLOSED", closedAt: iso(5) });
