@@ -324,7 +324,15 @@ function prepareCaches() {
 let watchSeq = 0;
 function compose(ctx, args, { capture = false, stdio, timeoutMin, watch, keepUp = false } = {}) {
   if (watch) {
-    const down = checkDocker({ image: cachesReady ? "blindforge-agent" : undefined });
+    // A Docker that is only slow for a moment (other builds and a regress starting containers at once) misses the 30-second
+    // probe now and then and answers again a minute later. Wait for it like after docker's own error, instead of throwing
+    // away the whole build on one slow answer; a Docker that is really frozen still fails after the wait
+    const image = cachesReady ? "blindforge-agent" : undefined;
+    let down = checkDocker({ image });
+    if (down) {
+      log(`${down}. Waiting up to 3 minutes for it to answer…`);
+      down = waitForDocker({ image });
+    }
     if (down) throw new InfraError(down);
   }
   prepareCaches();
