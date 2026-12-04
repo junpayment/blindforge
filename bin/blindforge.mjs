@@ -3087,9 +3087,11 @@ async function preview(appName, ref) {
   const head = sh("git", ["-C", ctx.workspace, "log", "-1", "--format=%h %s"]);
 
   log(`Starting ${isPr ? `PR #${ref}` : ref} (${head})… (the first run takes a few minutes)`);
-  // Ctrl+C only stops following the container logs, then proceeds to cleanup
+  // Ctrl+C, or a SIGTERM/SIGHUP from whatever started the preview (a closed terminal, a supervisor stopping it), only stops
+  // following the container logs, then proceeds to cleanup. Without a handler, SIGTERM ends node before the finally
+  // block and leaves the container and its network behind
   let interrupted = false;
-  process.on("SIGINT", () => { interrupted = true; });
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { interrupted = true; });
   try {
     const up = compose(ctx, ["--profile", "preview", "up", "-d", "--build", "--wait", "preview"]);
     if (up.status !== 0) throw new Error("Failed to start. Check `docker compose logs`");
@@ -3098,11 +3100,15 @@ async function preview(appName, ref) {
     // An older compose stops following the logs with "No such container" when another project's container goes away
     // (builds running alongside remove theirs all the time). That isn't a reason to stop the preview: follow the logs
     // again while the container is still running, and clean up only on Ctrl+C or when the container itself stopped
-    for (;;) {
-      compose(ctx, ["--profile", "preview", "logs", "-f", "--since", "1s", "--no-log-prefix", "preview"]);
-      // The event loop was blocked while following, so let a pending Ctrl+C reach its handler before deciding
-      await new Promise((r) => setTimeout(r, 200));
-      if (interrupted) break;
+    // Logs are read in short windows rather than with `logs -f`: a blocking follow keeps the event loop from seeing a
+    // signal sent to node alone (`kill <pid>`), so the preview would never clean up
+    let since = new Date().toISOString();
+    for (let tick = 0; !interrupted; tick++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const until = new Date().toISOString();
+      compose(ctx, ["--profile", "preview", "logs", "--since", since, "--until", until, "--no-log-prefix", "preview"]);
+      since = until;
+      if (interrupted || tick % 5 !== 4) continue;
       const ps = compose(ctx, ["--profile", "preview", "ps", "-q", "--status", "running", "preview"], { capture: true });
       if (!(ps.stdout ?? "").trim()) {
         log("The preview container stopped");
