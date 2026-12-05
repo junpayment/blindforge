@@ -1988,15 +1988,21 @@ async function implementLoop(ctx, firstPrompt, { scoreFirst = false } = {}) {
     }
 
     result ??= score(ctx);
+    // Passed, then failed only once the base branch that moved meanwhile was merged in: the merge (often a conflict
+    // resolution) broke it, not the attempt's own work
+    let brokenByBaseMerge = false;
     if (result.passed) {
       log(result.empty ? `attempt ${attempt}: gates passed. The holdout has 0 scenarios` : `attempt ${attempt}: passed`);
       const next = await passedOn(ctx, result);
       if (next.done) return next.code;
       result = next.result;
+      brokenByBaseMerge = true;
     }
-    failures = result.failures;
-    log(`attempt ${attempt}: failed — ${failures}`);
-    history.push({ attempt, gates: result.gates, ids: result.ids, intermittent: result.intermittent === true, reportDir: ctx.reportDir });
+    failures = brokenByBaseMerge
+      ? `This attempt passed, then failed after merging the new ${app.baseBranch ?? "main"} (another issue merged meanwhile; the merge, or its conflict resolution, broke something). Keep both this issue's change and what the other issue added. ${result.failures}`
+      : result.failures;
+    log(`attempt ${attempt}: failed — ${result.failures}`);
+    history.push({ attempt, gates: result.gates, ids: result.ids, intermittent: result.intermittent === true, reportDir: ctx.reportDir, brokenByBaseMerge });
 
     // Holdout failures: ask the judge whether the test, the implementation or the spec is wrong, up to judgeMaxCalls
     // times per run. By default right after the first failing attempt (judgeAfter), and also when acceptance tests
