@@ -83,3 +83,15 @@ test("not extended: the hard cap, a person is needed, or no usable report", () =
   assert.deepEqual(decideExtension([held("A1")], { attempt: 1, maxAttempts: 1, extraAttempts: 3 }),
     { extend: false, reason: "no earlier holdout result to compare with" });
 });
+
+test("a pass broken only by merging the new base branch gets one more attempt, not two in a row", () => {
+  const broken = { attempt: 3, gates: false, ids: [], brokenByBaseMerge: true };
+  const r = decideExtension([{ attempt: 2, gates: true, ids: ["Z1"] }, broken], { attempt: 3, maxAttempts: 3 });
+  assert.equal(r.extend, true);
+  assert.match(r.reason, /after merging the new base branch/);
+  const again = decideExtension([broken, { ...broken, attempt: 4 }], { attempt: 4, maxAttempts: 3 });
+  assert.equal(again.extend, false);
+  // Never past the cap, nor while waiting for a person
+  assert.equal(decideExtension([broken], { attempt: 6, maxAttempts: 3, extraAttempts: 3 }).extend, false);
+  assert.equal(decideExtension([broken], { attempt: 3, maxAttempts: 3, waiting: "spec" }).extend, false);
+});

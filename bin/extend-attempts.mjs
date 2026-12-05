@@ -8,6 +8,8 @@
 //     the implementation hasn't had a go at the corrected tests yet), or
 //   - the previous attempt failed the gates, and this one passed them and reached the holdout (no worse than the
 //     best earlier holdout result).
+//   - the attempt passed, then failed only once the base branch that moved meanwhile was merged in (brokenByBaseMerge;
+//     not twice in a row).
 // Never when the last two attempts failed the same way, the holdout run gave no usable report (HARNESS), or the run
 // is waiting for a person for any reason. (A spec or unsure verdict and infrastructure errors stop the run before
 // it gets here, but `waiting` covers them anyway.)
@@ -42,6 +44,12 @@ export function decideExtension(history, { attempt, maxAttempts, extraAttempts =
   if (!cur) return no("no attempt to compare");
   const prev = history.at(-2);
   if (cur.ids.includes("HARNESS")) return no("the test run produced no usable report (HARNESS)");
+
+  // It passed and only merging the base branch that moved meanwhile broke it: one more attempt to repair the merge, as a
+  // person would, unless the previous attempt already ended that way
+  if (cur.brokenByBaseMerge && !prev?.brokenByBaseMerge) {
+    return yes("it passed, then failed only after merging the new base branch");
+  }
 
   const fixedNow = cur.testFixed ?? [];
   // Tests the judge just corrected: the implementation hasn't been run against them yet
