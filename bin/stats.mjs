@@ -186,7 +186,12 @@ export function parseRun(raw) {
   // The last phase of a finished run ends when the run ended
   if (phase && run.done) phase.end = finishedAt ?? ms(raw?.updatedAt) ?? phase.start;
   const lastRegress = run.regress.at(-1);
-  if (lastRegress && lastRegress.end === null && run.done) lastRegress.end = finishedAt ?? ms(raw?.updatedAt) ?? lastRegress.start;
+  if (lastRegress && lastRegress.end === null && run.done) {
+    lastRegress.end = finishedAt ?? ms(raw?.updatedAt) ?? lastRegress.start;
+    // Killed, abandoned or ended by an error before the run finished: it says nothing about how long a regression run
+    // takes (counted as a 0-minute run, it made the regress SLOs look better than they are)
+    if (run.result === "abandoned" || run.stopped) lastRegress.unfinished = true;
+  }
   return run;
 }
 
@@ -532,7 +537,8 @@ export function parseSlo(cfg, where = "slo") {
 //   slotWait:    finished runs of the app (regress too) that started in the window: build + heavy slot wait (ms)
 //   humanWait:   stops for a person in the window: { ms, open } (open: still waiting, measured to now)
 //   leadTime:    issues merged in the window: first run → merge (ms)
-//   regressAffected / regressFull: finished regression runs in runs that started in the window, minus their heavy-slot wait (ms)
+//   regressAffected / regressFull: finished regression runs in runs that started in the window, minus their heavy-slot wait (ms).
+//                A run killed, abandoned or ended by an error mid-regression (unfinished) is left out
 //   infraFree:   finished issue runs that started in the window: true unless stopped by infra or a stall
 export function sloEvents(rawRuns, { app, since, until = null, now = Date.now(), issueInfo = new Map() } = {}) {
   const allRuns = rawRuns.filter((r) => r?.app === app).map(parseRun);
@@ -544,7 +550,7 @@ export function sloEvents(rawRuns, { app, since, until = null, now = Date.now(),
   const phases = Object.fromEntries(PHASES.map((p) => [p, []]));
   for (const ph of issueRuns.flatMap((r) => r.phases)) if (ph.end !== null && phases[ph.phase]) phases[ph.phase].push(ph.end - ph.start);
   const regress = appRuns.flatMap((r) => r.regress).filter((x) => x.end !== null);
-  const regressMs = (scope) => regress.filter((x) => x.scope === scope).map((x) => Math.max(0, x.end - x.start - x.waitMs));
+  const regressMs = (scope) => regress.filter((x) => x.scope === scope && !x.unfinished).map((x) => Math.max(0, x.end - x.start - x.waitMs));
   return {
     phases,
     slotWait: appRuns.filter((r) => r.done).map((r) => r.slotWaitMs + r.heavyWaitMs),
