@@ -760,3 +760,18 @@ test("parseRun: hidden tests run by a regression inside a build are the regress 
   const r = parseRun(raw);
   assert.deepEqual(r.phases.map((p) => [p.phase, p.end - p.start]), [["agent", 600_000], ["holdout", 240_000], ["regress", 1_800_000]]);
 });
+
+test("sloEvents: a regression run killed, abandoned or ended by an error mid-run is not counted as a quick one", () => {
+  const killed = runFile("regress", "main", 800, [[800, "regress: every hidden test against example/app@abc"]], { end: 800, result: "abandoned" });
+  const errored = runFile("regress", "main", 810, [
+    [810, "regress: every hidden test against example/app@abc"],
+    [810, "Error: Could not build the factory image: ERROR: Cannot connect to the Docker daemon"],
+  ], { end: 810, result: "error" });
+  const finished = runFile("regress", "main", 900, [
+    [900, "regress: every hidden test against example/app@abc"],
+    [925, "regress: all 10 passed"],
+  ], { end: 926 });
+  const ev = sloEvents([killed, errored, finished], { app: "sample-app", since: T0, now: NOW });
+  assert.deepEqual(ev.regressFull, [26 * MIN]);
+  assert.equal(parseRun(killed).regress[0].unfinished, true);
+});
