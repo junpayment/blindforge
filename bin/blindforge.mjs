@@ -30,6 +30,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { appPorts, baseUrls } from "./app-ports.mjs";
+import { reviewedPrIssue } from "./merge-check.mjs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
@@ -2564,7 +2565,7 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = 
     const url = openPr(ctx, {
       force: true,
       draft: false,
-      body: `🛑 Contains changes to exception paths, so no auto-merge. Needs human review and a manual merge.\n\n${hits.map((f) => `- \`${f}\``).join("\n")}${appTestsBody(ctx)}\n\nCloses #${ctx.issue}`,
+      body: `🛑 Contains changes to exception paths, so no auto-merge. Needs human review and a manual merge.\n\n${hits.map((f) => `- \`${f}\``).join("\n")}\n\nAfter the review, merge with \`blindforge merge ${ctx.app.name} <this PR number>\`: it also deploys and runs the regression check, which a merge on GitHub skips.${appTestsBody(ctx)}\n\nCloses #${ctx.issue}`,
     });
     releaseMergeLock(ctx);
     log(`Hit exception paths; waiting for approval: ${url}`);
@@ -2586,29 +2587,60 @@ async function finish(ctx, passed, failures, { holdoutEmpty = false, attempts = 
       force: true, draft: false, body: `✅ Passed the gates and the holdout.${appTestsBody(ctx)}\n\nCloses #${ctx.issue}` });
   mergePr(url);
   log(`Merged: ${url}`);
+  return afterMerge(ctx.app, ctx.issue, ctx.target, { releaseLock: () => releaseMergeLock(ctx) });
+}
+
+// What follows a merge, for blindforge's own merges and for a human's (blindforge merge): deploy, then the regression
+// run of regressAfterMerge. target ({ file, ids } of the merged spec) scopes an "affected" run; without it the run is full
+async function afterMerge(app, issue, target, { releaseLock = () => {} } = {}) {
   // Counted under the merge lock, so builds side by side don't lose a merge
-  const planned = planRegressAfterMerge(ctx.app);
-  const code = await deploy(ctx.app.name);
+  const planned = planRegressAfterMerge(app);
+  const code = await deploy(app.name);
   // The next build may merge now. The regression run below doesn't need the lock (it has its own names)
-  releaseMergeLock(ctx);
-  let regressPlan = planned;
-  if (planned === "full" && ctx.app.deferFullRegressWhenBusy !== false) {
+  releaseLock();
+  let regressPlan = planned === "affected" && !target ? "full" : planned;
+  if (regressPlan === "full" && app.deferFullRegressWhenBusy !== false) {
     const { othersAtWork, readActivity } = await import("./queue.mjs");
     const { states, slotHolders } = readActivity(STATE_DIR);
-    const busy = othersAtWork({ app: ctx.app.name, selfPid: process.pid, states, slotHolders });
-    const now = regressPlanNow(planned, busy);
-    regressPlan = now.plan;
+    const busy = othersAtWork({ app: app.name, selfPid: process.pid, states, slotHolders });
+    const now = regressPlanNow(regressPlan, busy);
+    regressPlan = now.plan === "affected" && !target ? null : now.plan;
     if (now.putOff) {
-      log(`regressAfterMerge: a full run is due, but other work on ${ctx.app.name} is running (${busy.filter((o) => o.command !== "queue").map((o) => `${o.command} ${o.target}`).join(", ")}); running the affected tests now and leaving the full run to an idle moment (the end of a queue, or blindforge regress)`);
+      log(`regressAfterMerge: a full run is due, but other work on ${app.name} is running (${busy.filter((o) => o.command !== "queue").map((o) => `${o.command} ${o.target}`).join(", ")}); ${regressPlan ? "running the affected tests now and leaving" : "leaving"} the full run to an idle moment (the end of a queue, or blindforge regress)`);
     }
   }
   if (code === 0 && regressPlan) {
     // A build scores only this spec's tests and @golden. Check that the merge didn't break any other spec's tests
     // ("affected": only the tests this spec touches, with every fullRegressEvery-th merge running everything)
     log(`regressAfterMerge: running ${regressPlan === "full" ? "every hidden test" : "the affected tests"} against the merged base branch`);
-    await regress(ctx.app.name, { merged: ctx.issue, ...(regressPlan === "affected" ? { affected: { file: ctx.target.file, ids: ctx.target.ids } } : {}) });
+    await regress(app.name, { merged: issue, ...(regressPlan === "affected" ? { affected: { file: target.file, ids: target.ids } } : {}) });
   }
   return code;
+}
+
+// blindforge merge: a human merges a PR that blindforge left for review (exception paths, an empty holdout) after
+// reading it. Merging it on GitHub by hand skips the deploy and the regression run that blindforge's own merges do;
+// this does the same steps as an auto-merge
+async function mergeReviewed(appName, prNumber) {
+  const app = loadApp(appName);
+  const pr = JSON.parse(sh("gh", ["pr", "view", String(prNumber), "-R", app.repo, "--json", "number,url,state,isDraft,headRefName"]));
+  const issue = reviewedPrIssue(pr);
+  setStatus({ stage: "Merge" });
+  mergePr(pr.url);
+  log(`Merged: ${pr.url}`);
+  // The merged spec scopes an "affected" regression run; read it from the merged base branch
+  let target = null;
+  const dir = join(ROOT, "work", app.name, `merge-${pr.number}`);
+  try {
+    cloneFresh(app.repo, dir);
+    const issueBody = sh("gh", ["issue", "view", String(issue), "-R", app.repo, "--json", "body", "-q", ".body"]);
+    target = findSpec(dir, issue, issueBody);
+  } catch (e) {
+    log(`Could not find the spec of #${issue} (${e.message}); the regression run after the merge runs every test`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return afterMerge(app, issue, target);
 }
 
 // Have the AI draft a spec from an issue and open a PR. No implementation.
@@ -3169,6 +3201,7 @@ const usage = `usage:
   blindforge build <app> <issue>
   blindforge resume <app> <issue>        continue from the issue's open draft PR (e.g. after a spec fix)
   blindforge deploy <app>
+  blindforge merge <app> <pr-number>      merge a PR blindforge left for review, then deploy and run the regression check
   blindforge regress <app>                run every hidden test against the base branch; failures go into one issue and the judge triages them
   blindforge queue <app> <issue>... [--parallel N] [--regress-at-end] [--dry-run]   build issues in order, N at once
   blindforge preview <app> <pr-number|branch>   (set the port with PREVIEW_PORT, default 8787)`;
@@ -3183,6 +3216,7 @@ const commands = {
   deploy: (a) => deploy(a),
   regress: (a) => regress(a),
   preview: (a, ref) => preview(a, ref),
+  merge: (a, pr) => mergeReviewed(a, pr),
 };
 if (cmd === "status") {
   const { statusTui } = await import("./status.mjs");

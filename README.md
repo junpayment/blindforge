@@ -101,7 +101,9 @@ blindforge build my-app <issue>   # hidden tests → implementation → auto-mer
 # A bug inside an existing spec (put "spec: specs/002-auth-login.md" in the issue body)
 blindforge build my-app <issue>   # skips the spec step and reuses that spec's tests
 
-# After you merge a PR by hand (one that touched an exception path)
+# A PR left for review (it touched an exception path): read it, then
+blindforge merge my-app <pr>      # merges, deploys and runs the regression check, like an auto-merge
+# If you merged it on GitHub instead
 blindforge deploy my-app          # creates a deploy-YYYYMMDD-N release
 
 # Watch
