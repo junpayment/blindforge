@@ -471,6 +471,7 @@ See [`apps/sample-app.yaml`](apps/sample-app.yaml).
 | `agentE2eMaxRuns` | With `agentE2e: related` or `full`, the most e2e commands the implementing AI is told to run per attempt (default `3`; `0` = no limit). Each e2e command rebuilds the app and starts a server, so the prompt also tells it to get `agentCheckCommand` green first, run the related spec files in one command, re-run only the failed tests (`--last-failed`, `<file>:<line>` or `-g`) and never run one test more than twice, leaving the rest to the gates. The e2e commands it actually ran (and their time, from its transcript) are added up in the run file as `agentE2e`, and `blindforge stats` shows them as `agent の e2e` |
 | `appCommand` | Starts the app on port 8787, run after the install |
 | `healthPath` | Path polled to decide that the app is up |
+| `appPorts` | Optional. Ports `appCommand` listens on when it starts several copies of the app (8787 is always one of them; `APP_PORTS` holds them, space-separated). Each Playwright worker of the hidden tests gets one (`BASE_URLS`), so one app server stops being the bottleneck of a long run |
 | `exceptions` | Paths that are never auto-merged. A trailing `/` means a directory. |
 | `contractDeletionPaths` | Paths where deleting lines blocks auto-merge. Pure additions are fine. |
 | `holdoutScope` | `targeted` (default): a build runs this spec's tests plus `@golden`. `all`: every test |

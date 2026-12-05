@@ -29,6 +29,7 @@ import {
   appendFileSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { appPorts, baseUrls } from "./app-ports.mjs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
@@ -347,6 +348,8 @@ function compose(ctx, args, { capture = false, stdio, timeoutMin, watch, keepUp 
     GATES_COMMAND: ctx.app.gatesCommand,
     APP_COMMAND: ctx.app.appCommand,
     HEALTH_PATH: ctx.app.healthPath ?? "/",
+    APP_PORTS: appPorts(ctx.app).join(" "),
+    BASE_URLS: baseUrls(ctx.app),
     ...ctx.extraEnv,
   };
   const base = ["compose", "-f", join(ROOT, "compose.yaml"), "-p", ctx.project];

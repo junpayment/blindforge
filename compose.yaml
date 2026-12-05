@@ -97,6 +97,9 @@ services:
       - pnpm-store:/home/pwuser/.pnpm-store
     environment:
       - TEST_MODE=1
+      # The ports appCommand listens on (appPorts, space-separated; 8787 by default). Several copies of the app spread
+      # the hidden tests' requests when one server is the bottleneck. The healthcheck waits for every port
+      - APP_PORTS=${APP_PORTS:-8787}
     command:
       - sh
       - -c
@@ -112,7 +115,7 @@ services:
         - CMD
         - node
         - -e
-        - "fetch('http://localhost:8787${HEALTH_PATH:-/}').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        - "Promise.all('${APP_PORTS:-8787}'.split(' ').filter(Boolean).map((p)=>fetch('http://localhost:'+p+'${HEALTH_PATH:-/}').then((r)=>{if(!r.ok)throw r.status}))).then(()=>process.exit(0)).catch(()=>process.exit(1))"
       interval: 5s
       start_period: 15m
       retries: 3
@@ -143,6 +146,9 @@ services:
       - ./reporter:/reporter:ro
     environment:
       - BASE_URL=http://localhost:8787
+      # With several appPorts: every app URL, comma-separated. The hidden tests' config gives each Playwright worker one
+      # of them (empty = BASE_URL only)
+      - BASE_URLS=${BASE_URLS:-}
       # Extra playwright arguments added by the factory (shorter timeouts, no retries and more workers for the check run against the unimplemented app; workers and --max-failures for regression runs)
       - HOLDOUT_ARGS=${HOLDOUT_ARGS:-}
       # Which tests to run (a Playwright --grep pattern). Empty runs them all. Passed quoted, so it may contain spaces
